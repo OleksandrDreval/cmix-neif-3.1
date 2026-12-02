@@ -101,14 +101,19 @@ Commands and seeds: `record/training.txt`.
 python3 tools/weights_header.py record/meta.nblb record/text1.nblb record/text2.nblb > bit_head_weights.h
 ```
 
-writes `src/bit_head_weights.h` of the entry byte for byte (sha256
-`fa71c04d…`). The header holds only the live values (cells and input columns
-that carry a weight) as a compact table; the tool decodes it again with the
-loader loop of `Head::LoadBlob` and stops on any difference.
+writes `src/bit_head_weights.h` of `cmix-neif-2.0` byte for byte (sha256
+`fa71c04d…`). In `cmix-neif-3.1` (Iteration 9), `src/bit_head_weights.h` (sha256
+`ae55dcb1…`) repacks those same 24,579 live weights **100 % bit-exactly** into
+single-byte `(e_code << 4) | s` entries (`kBlobW[24669]`, with 90 exception
+exponents) plus the 1,377-byte slot-1 4th-mantissa-bit mask (`kSlot1M4[1377]`,
+`((uint32_t)m4 << 19)` in `Head::LoadBlob`), yielding `0` ULP difference and
+`mismatches = 0` across `12,288` steps against `cmix-neif-2.0`.
 
 ## 5. Effect in the zones
 
 The replay of the frozen weights on the trace gives about -18.0 KB in the
 metadata zone, -323.9 KB in text 1 and -212.0 KB in text 2, in bytes against
-the same zone without BITLSTM and with the weights not counted. The program carries the three sets as one
-compact table of 49,158 B (24,579 live values).
+the same zone without BITLSTM and with the weights not counted. In `cmix-neif-2.0`,
+the program carried the three sets as a 49,158 B table (24,579 live values);
+`cmix-neif-3.1` packs the exact same float32 weights into **26,046 B** of `.rodata`
+(`kBlobW[24669]` + `kSlot1M4[1377]`, **-23,112 B** / **-47.0 %**).

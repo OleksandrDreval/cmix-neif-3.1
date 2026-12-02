@@ -21,8 +21,10 @@ static const unsigned long long DYN_HALTE =
 // poll.
 static const unsigned long long DYN_RESERVE_MIB = 32ULL;
 // The jury clamp is max(ru_maxrss, process-tree sum) <= 10 GiB.
+// 9175040 KiB = 8.75 GiB (9.395 GB), giving deckel = 8.5 GiB (9.127 GB):
+// ~873 MB margin below Hutter Prize 10 GB (10^10 B) ceiling while giving PPMd ~700-800 MiB.
 static const unsigned long long DYN_KLEMME_KIB =
-    (0) ? (0) : 3670016ULL;
+    (0) ? (0) : 9175040ULL;
 // Fixed safety margin below the clamp (the constant below).  It absorbs
 // whatever the anonymous part adds between two polls; measured worst case with
 // a coarse poll was 104 MiB.

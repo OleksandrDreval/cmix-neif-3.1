@@ -105,6 +105,9 @@ static bool census_block_active = false;
 #ifndef AUX_BUILD
 #define AUX_BUILD 0
 #endif
+#ifndef ENABLE_CLI_COMPRESS
+#define ENABLE_CLI_COMPRESS 0
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -116,7 +119,7 @@ namespace {
   long progress_steps = 10000;  // progress ticks per run (they also drive the huge-page collapse)
 }
 
-#if !(1 && !AUX_BUILD)
+#if !(1 && !AUX_BUILD) || ENABLE_CLI_COMPRESS
 static bool provide_dict_file(const char* src) {
   FILE* in = fopen(src, "rb");
   if (!in) return false;
@@ -950,6 +953,9 @@ int main(int argc, char** argv) {
   if ((argc != 1) && (argc < 4 || argc > 5 || strlen(argv[1]) != 2 || argv[1][0] != '-' ||
       (argv[1][1] != 'd' && argv[1][1] != 'e'
       && argv[1][1] != 'D'
+#if ENABLE_CLI_COMPRESS
+      && argv[1][1] != 'c'
+#endif
       ))) {
     return Help();
   }
@@ -993,6 +999,12 @@ int main(int argc, char** argv) {
     // dictionary is slot 1 of the stream
     input_path = argv[argc - 2];
     output_path = argv[argc - 1];
+#if ENABLE_CLI_COMPRESS
+    if (argc == 5 && argv[1][1] == 'c') {
+      dictionary = fopen(argv[2], "rb");
+      if (!dictionary) return Help();
+    }
+#endif
 #else
     input_path = argv[2];
     output_path = argv[3];
@@ -1072,7 +1084,7 @@ int main(int argc, char** argv) {
     goto print_end_message;
   }
 
-#if !(1 && !AUX_BUILD)   // the package form has no -c
+#if !(1 && !AUX_BUILD) || ENABLE_CLI_COMPRESS   // the package form has no -c
   if (argv[1][1] == 'c') {
       if (argv[1][1] == 'c' && argc == 5) {
         if (!provide_dict_file(argv[2])) return Help();

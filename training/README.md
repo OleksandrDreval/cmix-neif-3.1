@@ -15,23 +15,27 @@ decompressor. It serves reproducibility and attribution for `cmix-neif-3.1`
    from `enwik9`, ships the tools and the executed configurations, and gives
    the checksums at which a rerun can be compared. Section 9 says what can be
    rerun bit-exactly and what cannot.
-2. **Attribution.** In **`cmix-neif-3.1`**, **Oleksandr Dreval**
+2. **Attribution.** In **`cmix-neif-3.1`** (Iterations 1–9), **Oleksandr Dreval**
    (<https://github.com/OleksandrDreval>) upgraded the `.c5` probability codec
-   (including 100 % Stream A `{0, ±2, ±4, ±7}` QAT-grid coverage on a stride-4
-   2-bit magnitude tree, split-Dirichlet 4-way mixing, and 4-bit scale mantissa quantization) and applied full-network continuous-target $\alpha$-rescaled coupled
-   `mlp.up`/`mlp.down` (`blocks.0..15` with full 16-block Lehmer re-permutation),
-   KDA gate (`forget_gate_projection`, `output_gate_projection`),
-   `attention.{query,key,value,output}_projection`, and `embedding.*` /
-   `value_embeddings` / `prior_embedding` `{0, ±2, ±4, ±7}` multi-candidate Lagrangian RDO QAT snapping with
-   feature-Gram $G_{\text{up}}$ coordinate descent and closed-form analytical
-   $\text{ReLU}^2$/linear cross-covariance compensation (`qat-snap`) to
-   re-encode the `.c5` transformer weight container
-   (`tf/3_train/export/np2/tf1_np_codec.cpp`, from `3,744,629 B` to
-   `2,535,202 B`, `-1,209,427 B` per copy / `-2,418,854 B` in `S`) and rounded slot-1
-   mantissas + packed
-   `kBlobW[24669]` via single-byte `(e_code << 4) | s` encoding of `BITLSTM`
-   (`../src/bit_head_weights.h`, `-24,489 B` `.rodata`, `-49.8 %`)
-   without retraining. Upstream, the architecture of the transformer and its training recipe
+   (`tf/3_train/export/np2/tf1_np_codec.cpp`, mode `reenc-lossless`) with
+   Sign-Magnitude `ENC_INT4W` coding, per-`ci` context tables, 16-bucket density
+   contexts (`b` divisor `22528`, `M` prior `168000`), split-Dirichlet priors,
+   4-way lossless magnitude mixing (`p_tree`, `p_2d` with `kW2d = {0,5,8,6,0,4,6,4}`,
+   `p_rc` with `kWrc = {0,5,3,0,8,10,2,5}`, `p_grid` with `kWgr = {0,1,0,0,12,6,6,0}`)
+   preserving lossless per-row `gbit` flags, 4-way sign mixing (`(13*sw + 7*s2 + 2*sr + 10*p_src) >> 5`),
+   `rb << 1` `ENC_BF16C` and column-conditioned full 8-bit `ENC_F32HC`, header
+   `cm_role[8 * 256]`, `cname[16384]`, and inline `last_zrow[1024]` (without
+   net-negative `c3d` or `cn1`/`cn0` tables) — shrinking the `.c5` transformer
+   weight container from `3,744,629 B` to **`3,727,161 B`** (**`-17,468 B` per
+   copy / `-34,936 B` in `S`**, FNV-1a-64 `0x9eadded350fbaf1a`, sha256 `40a782a4...`,
+   **597/597 tensors 100 % bit-identical to `cmix-neif-2.0`**; the lossy
+   quantization experiments of Iterations 4–8 were rejected after full-`enwik9`
+   testing) — and repacked `BITLSTM` **100 % bit-exactly** into
+   `kBlobW[24669]` (single-byte `(e_code << 4) | s` with 90 exception exponents)
+   plus the 1,377-byte 4th-mantissa-bit table `kSlot1M4[1377]`
+   (`../src/bit_head_weights.h`, **`26,046 B` total `.rodata`**, **`-23,112 B` /
+   `-47.0 %`** vs `2.0`'s `49,158 B`, `mismatches = 0` over `12,288` steps) without
+   retraining. Upstream, the architecture of the transformer and its training recipe
    are Vladimir Malinovskii's `cmix-neif-beehive`, whose weights were the start
    of the training in `cmix-neif-2.0` (Marcus Wölk); its trainer descends from Vladimir Ivanov's
    `fx2-cmix-transformer`; the design of BITLSTM comes from David Freelan's
@@ -42,7 +46,8 @@ decompressor. It serves reproducibility and attribution for `cmix-neif-3.1`
 The pipeline is that of `cmix-neif-1.0` (its `training/` directory,
 `https://github.com/marwoelk/cmix-neif-1.0`), with the stream form, the model,
 the training recipe, the container formats and the training of BITLSTM of
-`cmix-neif-2.0` and the `.c5` probability/QAT-snap and slot-1 refinements of `cmix-neif-3.1`.
+`cmix-neif-2.0` and the lossless `.c5` entropy-coding and bit-exact `BITLSTM`
+packing upgrades of `cmix-neif-3.1` (Iteration 9).
 Section 10 lists the differences.
 
 Everything in this directory is distributed under **GPL-3.0-only** (an
@@ -76,15 +81,15 @@ training package: 488,038,367 tokens, 203,023,960,672 B of priors
 checkpoint (.tch) --> reference weight file (.bin) + manifest (.bin.json)
   |
   v (e) export at window 2048: bf16 rounding, v3, dead neurons, collapsed   tf/3_train/export/
-  |     rows zeroed, v4, v5, NP2 + cmix-neif-3.1 probability/zrow + qat-snap upgrades
-weights-poc8m_w2048_tf2t3_pruned_v5k_np2.c5  2,535,202 B, sha256 40428a64...
-         (re-encoded from 3,744,629 B, sha256 729694cb... in 2.0;
+  |     rows zeroed, v4, v5, NP2 + cmix-neif-3.1 lossless 4-way `.c5` re-encoding
+weights-poc8m_w2048_tf2t3_pruned_v5k_np2.c5  3,727,161 B, sha256 40a782a4...
+         (losslessly re-encoded from 3,744,629 B, sha256 729694cb... in 2.0; 597/597 bit-identical;
                                                   appended to both executables)
 
 enwik9 --(f) trace run ("-e", trace build) --> inputs of BITLSTM for every bit it sees
           --> three zones (metadata blocks, text 1, text 2)
           --> GPU training per zone, fine-tuning on rounded weights          bitl/
-          --> bfloat16, 3 x 22,426 B --> src/bit_head_weights.h (compiled into the program)
+          --> bfloat16, 3 x 22,426 B --> src/bit_head_weights.h (repacked bit-exactly to 26,046 B in cmix-neif-3.1)
 ```
 
 The coder-side tools of (a), (b) and (f) are plain builds of the source of
@@ -349,7 +354,7 @@ configurations (`window_size`).
 | zeroing of collapsed attention rows, format v4 | `export4/convert_container_v4.py` | 3,769,904 B, sha256 `38b7c162…` |
 | format v5 (entropy coding of the weights) | `export4/convert_container_v5.py` | 3,767,643 B, sha256 `11ef8fdf…` |
 | format NP2 (order of interchangeable neuron groups coded by their permutation; dead key dimensions of the KDA layers zeroed) | `export/np2/np2_container.py np <v5> <out> k fw np2 dead` | 3,744,629 B, sha256 `729694cba4969b7d833686ed3f597ff04d3b226da849d5f8004ec020a0ed9563` |
-| format NP2 (`cmix-neif-3.1` split-Dirichlet probability mixing + 100 % Stream A grid + unconditional 4-bit scale/f32 mantissas + full-network continuous-target $\alpha$-rescaled multi-candidate Lagrangian RDO & coupled `qat-snap`) | `export/np2/tf1_np_codec qat-snap <in.c5> <out.c5>` | 2,535,202 B, sha256 `40428a648aa56b74c6e6359e910fad4d092817062614ee8c7a2fed7cfb9538f7` |
+| format NP2 (`cmix-neif-3.1` 100 % lossless 4-way probability mixing & header/scale upgrades, 597/597 bit-identical to `2.0`) | `export/np2/tf1_np_codec reenc-lossless <in.c5> <out.c5>` | 3,727,161 B, sha256 `40a782a4a5dcf451be790709f9ea1738aef6b3cd338dc7610a5bc43889c7a6ad` |
 
 `export4/export.sh` runs the second to fourth step; when no neuron is dead it
 passes the container on unchanged. For this package the steps from the
@@ -428,11 +433,13 @@ new form with a context-mixing coder of its own; the compressor derives the
 same dictionary and the same order from them. Their writers belong to the
 development tree. The derivation of the word set, the hints and the order is
 in section 8 and `data/README.md` of the `training/` directory of
-`cmix-neif-1.0`. The PGO profile (`pgo_data/default.profdata`) was recorded
-with an instrumented build of the configuration of this entry, from a
-compression of `enwik9` and a decompression of the start of its archive, on
-an earlier state of the source; the 18 functions changed since then are
-compiled without profile data.
+`cmix-neif-1.0`. The PGO profile (`pgo_data/default.profdata`) was originally recorded
+with an instrumented build of `cmix-neif-2.0`, from a
+compression of `enwik9` and a decompression of the start of its archive; in
+`cmix-neif-3.1` (Iteration 9), `build_and_construct_comp.sh` defaults to
+`REGEN_PGO=1`, regenerating `pgo_data/default.profdata` (`223,832 B` on
+`c2d-standard-4`, sha256 `2167a551...`) via verified `-c -> -d -> cmp` runs on
+`prof_input/input` (or reusing the shipped profile when `REGEN_PGO=0`).
 
 ---
 
@@ -447,7 +454,7 @@ compiled without profile data.
 | container from the reference weight file | **yes, deterministically**; rerun for this package up to format NP2, bit for bit, with the tools of this directory (section 6) |
 | trace of BITLSTM | deterministic given `cmix_trace` (the source of the entry with `trainmodes.patch`) and the container; the trace itself is not part of this package |
 | BITLSTM weights from the trace | **no**, GPU training; the result files are in `bitl/record/` |
-| `src/bit_head_weights.h` from the three weight files | **yes**, byte for byte (`weights_header.py`) |
+| `src/bit_head_weights.h` from the three weight files | **yes**, byte for byte (`weights_header.py` writes the `2.0` layout; `cmix-neif-3.1` repacks those exact decoded float32 weights **bit-identically** into `kBlobW[24669] + kSlot1M4[1377]`, `26,046 B` `.rodata`, `mismatches = 0` over `12,288` steps) |
 | the archive from given weights | **yes, deterministically**; this is what the entry's own verification proves |
 
 The weight container and the BITLSTM weights are therefore **inputs** to the

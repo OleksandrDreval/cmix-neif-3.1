@@ -98,8 +98,11 @@ int main(int argc, char** argv) {
   printf("--- Benchmark Summary ---\n");
   printf("Mean: base_bpb = %.6f, fw_bpb = %.6f\n", mean_base, mean_fw);
 
-  if (mean_fw > 5.0) {
-    fprintf(stderr, "Cross-entropy regression detected (mean_fw > 5.0)!\n");
+  const double max_base = (max_tokens > 0 && max_tokens <= 4096) ? 5.70 : 5.95;
+  const double max_fw   = (max_tokens > 0 && max_tokens <= 4096) ? 2.15 : 2.80;
+  if (mean_base > max_base || mean_fw > max_fw) {
+    fprintf(stderr, "Cross-entropy regression detected (mean_base=%.6f > %.2f or mean_fw=%.6f > %.2f)!\n",
+            mean_base, max_base, mean_fw, max_fw);
     return 1;
   }
   printf("Cross-entropy verification PASSED.\n");

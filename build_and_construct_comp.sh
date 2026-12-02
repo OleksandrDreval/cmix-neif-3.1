@@ -30,23 +30,23 @@ PAK_SSTRIP="1"
 PAK_PACKER="cmstub"
 
 # building with PGO
-if [[ "${REGEN_PGO:-0}" != "1" && -s ./pgo_data/default.profdata ]]; then
+REGEN_PGO="${REGEN_PGO:-1}"
+if [[ "$REGEN_PGO" != "1" && -s ./pgo_data/default.profdata ]]; then
   echo "Reusing existing PGO profile ./pgo_data/default.profdata"
 else
   rm -rf pgo_data
   mkdir -p pgo_data
-  make CC="$CXX_BIN" CFLAGS_DEFINES="$CFLAGS_DEFINES" prof_gen -j || exit 1
+  make CC="$CXX_BIN" CFLAGS_DEFINES="$CFLAGS_DEFINES -DENABLE_CLI_COMPRESS=1" prof_gen -j || exit 1
 
-  ./cmix -c ./prof_input/input ./prof_comp > ./prof_output
-  # The real -e run enters compression through the dictionary/preprocessor path;
-  # include a small sample of that route so PGO does not overfit to nodict only.
-  # Only the run with the dictionary may get a corpus-representative stream
-  # (K1_TRAIN_FILE), because that is the route the -e path takes; the run
-  # without dictionary above covers a path -e never takes.
+  # The real -e run enters compression through the dictionary/preprocessor path,
+  # and the shipped archive9 decompressor runs the -d/selfextract_decomp path.
+  # Profile both routes on a small sample (nodict -c has no .dict and fails E553).
   K1_TRAIN="./prof_input/input"
-  ./cmix -c ./dictionary/english.dic "$K1_TRAIN" ./prof_comp_dict > ./prof_output_dict
-  rm ./prof_comp ./prof_output ./prof_comp_dict ./prof_output_dict
-  "$PROFDATA_BIN" merge -output=default.profdata ./pgo_data/*
+  ./cmix -c ./dictionary/english.dic "$K1_TRAIN" ./prof_comp_dict > ./prof_output_dict || exit 1
+  ./cmix -d ./prof_comp_dict ./prof_decomp_dict > ./prof_output_decomp || exit 1
+  cmp -s "$K1_TRAIN" ./prof_decomp_dict || exit 1
+  rm -f ./prof_comp_dict ./prof_output_dict ./prof_decomp_dict ./prof_output_decomp
+  "$PROFDATA_BIN" merge -output=default.profdata ./pgo_data/* || exit 1
   mv default.profdata pgo_data/
 fi
 

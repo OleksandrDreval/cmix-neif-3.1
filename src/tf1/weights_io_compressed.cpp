@@ -364,9 +364,10 @@ void FrischInt4(CountNode* p, size_t n = size_t(kNamenN) * 12 * 8) {
   for (size_t i = 0; i < n; i++)
     p[i] = CountNode{uint16_t((i & 7) == 4 ? 24 : ((i & 7) == 5 ? 4 : 1)), 1};
 }
-void CopyWarmCN(CountNode* dst, const CountNode* src, size_t n, int sh) {
+void CopyWarmCN(CountNode* dst, const CountNode* src, size_t n, int sh, bool fl24 = false) {
   for (size_t u = 0; u < n; u++) {
     uint16_t g0 = src[u].n0 >> sh, g1 = src[u].n1 >> sh;
+    if (fl24 && ((u + 1) & 7) == 4 && g0 < 24) g0 = 24;
     dst[u] = CountNode{uint16_t(g0 ? g0 : 1), uint16_t(g1 ? g1 : 1)};
   }
 }
@@ -374,30 +375,28 @@ void CopyWarmCN(CountNode* dst, const CountNode* src, size_t n, int sh) {
 // the models of load_v2 that this container reaches
 struct ModelleId {
   uint8_t meta_prev;
-  uint8_t last_zrow[1024];      // zero-row mask (+ row sq bucket << 1) of immediately preceding ENC_INT4W tensor
+  uint8_t last_zrow[1024];           // zero-row mask (+ row sq bucket << 1) of immediately preceding ENC_INT4W tensor
   size_t last_zrow_n;
   int last_int4_ci, last_bf16_ci, last_f32_ci;
   uint16_t* bf16c[kNamenN];     // ENC_BF16C lo trees per canonical name (5 * 257 * 256), on first use
   uint16_t* f32hl_ci[kNamenN];  // ENC_F32HC lo trees per canonical name (6 * 257 * 256), on first use
   CountNode* bf16c_hi[kNamenN]; // ENC_BF16C hi counting tree per canonical name, on first use
   CountNode* f32hc[kNamenN];    // ENC_F32HC hi trees per canonical name, on first use
-  CountNode* cname[16384];      // order-2 ASCII name trees, per context on first use
+  CountNode* cname[16384];      // order-2 name trees, per context on first use
   // Contiguous block of {1, 1} CountNodes:
   CountNode zrow, tname, tblock, tmeta;
-  CountNode zr_ctx[kNamenN * 2];
+  CountNode zr_ctx[kNamenN * 4];
   CountNode sign_int4w[kNamenN * 128];
   CountNode sign_2d[kNamenN * 256];
   CountNode sign_rc[kNamenN * 256];
   CountNode cmeta[256 * 256];   // order-1 metadata trees
   CountNode cm_role[8 * 256];   // header byte-role metadata trees
-  CountNode cn1[256 * 256];     // order-1 name character trees
-  CountNode cn0[256];           // order-0 name character tree
   CountNode bf_hi_prev[256 * 256];
   CountNode f32_hi_prev[256 * 256];
   CountNode cplane[2 * 256];    // byte planes 0 and 1 of ENC_PLANE4
-  CountNode cint4w[kNamenN * 12 * 8];
-  CountNode c2d[kNamenN * 64 * 4];
-  CountNode c3d[kNamenN * 128 * 4];
+  // Contiguous block of Int4 CountNodes:
+  CountNode cint4w[kNamenN * 16 * 8];
+  CountNode c2d[kNamenN * 128 * 8];
   // Contiguous block of 1024-initialized shift-tree uint16_t nodes:
   uint16_t plane[4 * 256];      // byte planes 2 and 3 of ENC_PLANE4
   uint16_t bf16_hi[256];        // ENC_BF16
@@ -408,12 +407,38 @@ struct ModelleId {
 // format NP, end of stream A (np_fresh_values of load_v2): the int4 trees,
 // the zero-row flag, the per-name trees of the row scales and, for NP2, the
 // f32 trees start fresh
+#if NEIF_TF1_WC5
+__attribute__((noinline, cold)) void NpFrisch(ModelleId* m, bool is_np2 = true) {
+#else
 __attribute__((noinline, cold)) void NpFrisch(ModelleId* m) {
+#endif
   FrischInt4(m->cint4w);
   m->zrow = CountNode();
   FrischCN(m->sign_int4w, kNamenN * 128);
   m->last_zrow_n = 0;
   m->last_int4_ci = m->last_bf16_ci = m->last_f32_ci = -1;
+#if NEIF_TF1_WC5
+  if (is_np2) {
+    Frisch16(m->f32hl, 257 * 256);
+    for (int c = 0; c < kNamenN; c++) {
+      std::free(m->bf16c[c]);
+      m->bf16c[c] = nullptr;
+      std::free(m->f32hl_ci[c]);
+      m->f32hl_ci[c] = nullptr;
+      std::free(m->bf16c_hi[c]);
+      m->bf16c_hi[c] = nullptr;
+      std::free(m->f32hc[c]);
+      m->f32hc[c] = nullptr;
+    }
+  } else {
+    for (int c = 0; c < kNamenN; c++) {
+      std::free(m->bf16c[c]);
+      m->bf16c[c] = nullptr;
+      std::free(m->bf16c_hi[c]);
+      m->bf16c_hi[c] = nullptr;
+    }
+  }
+#else
   Frisch16(m->f32hl, 257 * 256);
   for (int c = 0; c < kNamenN; c++) {
     std::free(m->bf16c[c]);
@@ -425,6 +450,7 @@ __attribute__((noinline, cold)) void NpFrisch(ModelleId* m) {
     std::free(m->f32hc[c]);
     m->f32hc[c] = nullptr;
   }
+#endif
 }
 
 size_t Elementbytes(uint8_t dtype) { return dtype == DT_I8 ? 1 : (dtype == DT_BF16 ? 2 : 4); }
@@ -448,18 +474,25 @@ __attribute__((noinline, cold)) void NpZiffern(const WTensor& t, uint8_t key, ui
     }
 }
 
+#if NEIF_TF1_WC5
+WeightsFile LoadId(Reader& r, const char* path, bool is_np2 = true) {
+#else
 WeightsFile LoadId(Reader& r, const char* path) {
+#endif
   (void)path;
   const uint32_t n_tensors = r.u32();
   const uint32_t nA = r.u32(), lenA = r.u32(), K = r.u32();
+  if (nA > n_tensors || lenA > r.left || K > (1u << 20)) msg_stop(235);
   // stream A starts after the header; its zero cache byte is not stored
   BinDecoder dec(r.p - 1, size_t(lenA) + 1);
   const size_t nx = K / 4 + 1;
   uint32_t* x = static_cast<uint32_t*>(std::calloc(nx, sizeof(uint32_t)));   // the carried number
   uint8_t* bufB = nullptr;   // stream B with its carried head
+  static_assert(sizeof(ModelleId) % 8 == 0, "ModelleId size");
   ModelleId* m = static_cast<ModelleId*>(std::calloc(8, sizeof(ModelleId) / 8));
   m->last_int4_ci = m->last_bf16_ci = m->last_f32_ci = -1;
-  FrischCN(&m->zrow, (&m->c3d[kNamenN * 128 * 4] - &m->zrow));
+  FrischCN(&m->zrow, (&m->cplane[2 * 256] - &m->zrow));
+  FrischInt4(m->cint4w, size_t(kNamenN) * (16 + 128) * 8);
   Frisch16(m->plane, (&m->f32hl[257 * 256] - m->plane));
 
   bool in_A = true;
@@ -468,7 +501,7 @@ WeightsFile LoadId(Reader& r, const char* path) {
     uint8_t b;
     if (in_A) {
       CountNode* t2 = &m->cm_role[role * 256];
-      uint32_t w = role ? 15u : 10u;
+      uint32_t w = role ? 15u : 14u;
       uint32_t node = 1;
       for (int k = 0; k < 8; k++) {
         int bit = dec.decode_p(((16u - w) * ProbCN(&t1[node]) + w * ProbCN(&t2[node])) >> 4);
@@ -510,17 +543,23 @@ WeightsFile LoadId(Reader& r, const char* path) {
       std::memcpy(bufB + 1, x, K);
       std::memcpy(bufB + 1 + K, r.p + lenA, r.left - lenA);
       dec = BinDecoder(bufB, nb);
+#if NEIF_TF1_WC5
+      NpFrisch(m, is_np2);
+#else
       NpFrisch(m);
+#endif
     }
     size_t ci;
     int blk = -1;
     if (dec.decode_cbit(&m->tname, CNT_LIMIT_TMPL)) {
+      if (t_prev < 0 || tmpl[t_prev].succ < 0) msg_stop(268);
       ci = size_t(tmpl[t_prev].succ);
       if (tmpl[ci].isblk)
         blk = dec.decode_cbit(&m->tblock, CNT_LIMIT_TMPL) ? t_prev_blk : t_prev_blk + 1;
     } else {
       char nm[256];
       size_t len = get_meta(0);
+      if (len == 0 || belegt + len > sizeof(pool)) msg_stop(268);
       uint32_t c2 = 0, c1 = 0;
       for (size_t k = 0; k < len; k++) {
         CountNode*& tree = m->cname[((c2 & 127u) << 7) | (c1 & 127u)];
@@ -528,25 +567,7 @@ WeightsFile LoadId(Reader& r, const char* path) {
           tree = static_cast<CountNode*>(std::malloc(256 * sizeof(CountNode)));
           FrischCN(tree, 256);
         }
-        uint32_t ch;
-        if (in_A) {
-          CountNode* t1 = &m->cn1[c1 * 256];
-          uint32_t node = 1;
-          for (int b_i = 0; b_i < 8; b_i++) {
-            uint32_t p2 = ProbCN(&tree[node]), p1 = ProbCN(&t1[node]), p0 = ProbCN(&m->cn0[node]);
-            uint32_t p = (uint32_t(tree[node].n0) + tree[node].n1 <= 3u)
-                             ? ((2u * p2 + 12u * p1 + 2u * p0) >> 4)
-                             : ((15u * p2 + p1) >> 4);
-            int bit = dec.decode_p(p);
-            UpdCN(&tree[node], bit, CNT_LIMIT_NAME);
-            UpdCN(&t1[node], bit, CNT_LIMIT_NAME);
-            UpdCN(&m->cn0[node], bit, CNT_LIMIT_NAME);
-            node = (node << 1) | uint32_t(bit);
-          }
-          ch = node - 256;
-        } else {
-          ch = dec.decode_ctree(tree, 8, CNT_LIMIT_NAME);
-        }
+        uint32_t ch = dec.decode_ctree(tree, 8, CNT_LIMIT_NAME);
         nm[k] = char(ch);
         c2 = c1;
         c1 = ch;
@@ -587,11 +608,13 @@ WeightsFile LoadId(Reader& r, const char* path) {
     uint8_t hdr[35];
     size_t hlen;
     if (dec.decode_cbit(&m->tmeta, CNT_LIMIT_TMPL)) {
+      if (tmpl[ci].hlen < 3) msg_stop(235);
       hlen = tmpl[ci].hlen;
       std::memcpy(hdr, tmpl[ci].hdr, hlen);
     } else {
       hdr[0] = get_meta(1);
       hdr[1] = get_meta(2);
+      if (hdr[1] > 8) msg_stop(235);
       hlen = 3 + 4 * size_t(hdr[1]);
       for (size_t k = 2; k < hlen; k++)
         hdr[k] = get_meta(k + 1 == hlen ? 7 : (3 + ((k - 2) & 3)));
@@ -602,6 +625,8 @@ WeightsFile LoadId(Reader& r, const char* path) {
     t_prev = int(ci);
     if (blk >= 0) t_prev_blk = blk;
 
+    if (blk < -1 || blk >= 16) msg_stop(235);
+    if (hdr[0] > DT_I32) msg_stop(234);
     WTensor& t = wf.T(int(ci), blk);
     t.dtype = hdr[0];
     t.ndim = hdr[1];
@@ -610,11 +635,13 @@ WeightsFile LoadId(Reader& r, const char* path) {
       uint32_t v = 0;
       for (int k = 0; k < 4; k++) v |= uint32_t(hdr[2 + 4 * d + k]) << (8 * k);
       t.shape[d] = v;
+      if (v == 0 || numel > (1ULL << 26) / v) msg_stop(235);
       numel *= v;
     }
     t.numel = numel;
     const size_t bytes = numel * Elementbytes(t.dtype);
     t.data = static_cast<uint8_t*>(std::calloc(bytes, 1));
+    if (!t.data) msg_stop(235);
     const uint8_t npkey = uint8_t(hdr[hlen - 1] & 0x60);  // key tensor of a group
     const uint8_t encoding = uint8_t(hdr[hlen - 1] & 0x1F);
     const size_t rows = t.ndim > 1 ? t.shape[0] : 1;
@@ -623,45 +650,54 @@ WeightsFile LoadId(Reader& r, const char* path) {
     switch (encoding) {
       case ENC_INT4W: {
         if (rows > sizeof(m->last_zrow)) msg_stop(190);
+        if (!rows || !cols) msg_stop(235);
         std::memset(m->last_zrow, 0, rows);
         m->last_zrow_n = rows;
         int8_t* out = reinterpret_cast<int8_t*>(t.data);
         if (in_A) {
-          static constexpr uint8_t kW2d[4] = {0, 4, 2, 2};
-          CountNode* cw = &m->cint4w[ci * 64];
-          CountNode* c2 = &m->c2d[ci * 256];
-          CountNode* c3 = &m->c3d[ci * 512];
+          static constexpr uint8_t kW2d[8] = {0, 5, 8, 6, 0, 4, 6, 4};
+          static constexpr uint8_t kWrc[8] = {0, 5, 3, 0, 8, 10, 2, 5};
+          static constexpr uint8_t kWgr[8] = {0, 1, 0, 0, 12, 6, 6, 0};
+          CountNode* cw = &m->cint4w[ci * 128];
+          CountNode* c2 = &m->c2d[ci * 1024];
           CountNode* sw = &m->sign_int4w[ci * 128];
           CountNode* s2 = &m->sign_2d[ci * 256];
           CountNode* sr = &m->sign_rc[ci * 256];
           size_t sc = ci;
+          int wsh = 2;
           if (cw[0].n0) {
             cw[0].n0 = 0;
             if (m->last_int4_ci >= 0) {
               sc = size_t(m->last_int4_ci);
-              CopyWarmCN(sw, &m->sign_int4w[sc * 128], 128, 4);
-              CopyWarmCN(s2, &m->sign_2d[sc * 256], 256, 4);
-              CopyWarmCN(sr, &m->sign_rc[sc * 256], 256, 4);
+              wsh = 4;
+              const ptrdiff_t dsc = ptrdiff_t(sc) - ptrdiff_t(ci);
+              const struct { CountNode* p; size_t n; } sp[] = {{sw, 128}, {s2, 256}, {sr, 256}};
+              for (const auto& q : sp) CopyWarmCN(q.p, q.p + dsc * ptrdiff_t(q.n), q.n, 5);
+            } else {
+              wsh = 0;
             }
           }
-          if (sc != ci || m->last_int4_ci >= 0) {
-            CopyWarmCN(cw + 1, &m->cint4w[sc * 64 + 1], 63, 4);
-            CopyWarmCN(c2 + 1, &m->c2d[sc * 256 + 1], 255, 4);
-            CopyWarmCN(c3 + 1, &m->c3d[sc * 512 + 1], 511, 4);
+          if (wsh) {
+            bool fl = sc != ci;
+            CopyWarmCN(cw + 1, &m->cint4w[sc * 128 + 1], 127, wsh, fl);
+            CopyWarmCN(c2 + 1, &m->c2d[sc * 1024 + 1], 1023, wsh, fl);
           }
           m->last_int4_ci = int(ci);
-          uint64_t* cs = static_cast<uint64_t*>(std::calloc(cols * 7, sizeof(uint64_t)));
+          uint64_t* cs = static_cast<uint64_t*>(std::calloc(cols * 11, sizeof(uint64_t)));
           int* cstate = reinterpret_cast<int*>(cs + cols);
           uint32_t* c_vis = reinterpret_cast<uint32_t*>(cstate + cols);
-          uint32_t* c_n0 = c_vis + 4 * cols;
-          uint32_t* c_pos = c_n0 + 4 * cols;
-          uint64_t t_vis[4] = {0}, t_n0[4] = {0};
-          uint64_t t_pos = 0, tot_sq = 0;
+          uint32_t* c_n0 = c_vis + 8 * cols;
+          uint32_t* c_nz = c_n0 + 8 * cols;
+          uint32_t* c_off = c_nz + cols;
+          uint32_t* c_pos = c_off + cols;
+          uint64_t t_vis[8] = {0}, t_n0[8] = {0};
+          uint64_t t_nz = 0, t_off = 0, t_pos = 0, tot_sq = 0;
           uint64_t n = 0, T = 0, N = 0;
-          int prev_z = 0;
+          int prev_z = 0, prev_g = 0;
           for (size_t r0 = 0; r0 < rows; r0++) {
             int8_t* row = out + r0 * cols;
-            CountNode* zc = &m->zr_ctx[ci * 2 + prev_z];
+            const int8_t* prev_row = (r0 > 0) ? (row - cols) : nullptr;
+            CountNode* zc = &m->zr_ctx[ci * 4 + prev_z];
             int zbit = dec.decode_p((4u * ProbCN(&m->zrow) + 12u * ProbCN(zc)) >> 4);
             UpdCN(&m->zrow, zbit, CNT_LIMIT_ZROW);
             UpdCN(zc, zbit, CNT_LIMIT_ZROW);
@@ -670,29 +706,27 @@ WeightsFile LoadId(Reader& r, const char* path) {
               m->last_zrow[r0] = 1;
               continue;
             }
+            int gbit = dec.decode_cbit(&m->zr_ctx[ci * 4 + 2 + prev_g], CNT_LIMIT_ZROW);
+            prev_g = gbit;
             uint64_t rs = 0, r_sq = 0;
             uint32_t ps = 0;
             int r_sbal = 0;
-            uint32_t r_vis[4] = {0}, r_n0[4] = {0};
-            uint32_t r_pos = 0;
-            uint32_t prev_mag = 0, prev2_mag = 0;
+            uint32_t r_vis[8] = {0}, r_n0[8] = {0};
+            uint32_t r_nz = 0, r_off = 0, r_pos = 0;
+            uint32_t prev_mag = 0;
             for (size_t k = 0; k < cols; k++) {
-              uint64_t M = (T * 65536 + 16 * 65536) / (N + 16);
+              uint64_t M = (T * 65536 + 12 * 168000) / (N + 12);
               if (M < 1) M = 1;
-              uint64_t rr = (rs * 65536 + 6 * M) / (k + 6);
-              uint64_t cc = (cs[k] * 65536 + 8 * M) / (n + 8);
+              uint64_t rr = (rs * 65536 + 16 * M) / (k + 16);
+              uint64_t cc = (cs[k] * 65536 + 24 * M) / (n + 24);
               uint64_t w_mag = (rr * cc / M) >> 4;
-              uint32_t up_mag = (r0 > 0) ? uint32_t(std::abs(int(row[k - cols]))) : 0;
-              uint32_t dg_mag = (r0 > 0 && k > 0) ? uint32_t(std::abs(int(row[k - cols - 1]))) : 0;
-              uint32_t ur_mag = (r0 > 0 && k + 1 < cols) ? uint32_t(std::abs(int(row[k - cols + 1]))) : 0;
+              uint32_t up_mag = prev_row ? uint32_t(std::abs(int(prev_row[k]))) : 0;
               uint32_t pm_bin = prev_mag == 0 ? 0 : (prev_mag <= 2 ? 1 : (prev_mag <= 4 ? 2 : 3));
               uint32_t um_bin = up_mag == 0 ? 0 : (up_mag <= 2 ? 1 : (up_mag <= 4 ? 2 : 3));
-              uint32_t ctx2d_base = (pm_bin << 2) | um_bin;
-              uint32_t ctx3d_base = (pm_bin << 3) | ((prev2_mag > 0 ? 1u : 0u) << 2) |
-                                    (((dg_mag + ur_mag) > 0 ? 1u : 0u) << 1) | (up_mag > 0 ? 1u : 0u);
+              uint32_t ctx2d_base = ((pm_bin << 2) | um_bin) * 2 + uint32_t(gbit);
               uint32_t node = 1;
-              for (int bit_k = 0; bit_k < 2; bit_k++) {
-                constexpr uint64_t dr1 = 384, dc1 = 12, dr2 = 64, dc2 = 20;
+              for (int bit_k = 0; bit_k < 3 - gbit; bit_k++) {
+                constexpr uint64_t dr1 = 16, dc1 = 32, dr2 = 16, dc2 = 256;
                 uint64_t t_n1 = t_vis[node] - t_n0[node];
                 uint64_t r_n1 = r_vis[node] - r_n0[node];
                 uint64_t c_n1 = c_vis[node * cols + k] - c_n0[node * cols + k];
@@ -701,59 +735,69 @@ WeightsFile LoadId(Reader& r, const char* path) {
                 uint64_t p1_r = ((r_n1 << 12) + dr1 * p1_t) / (r_vis[node] + dr1);
                 uint64_t p1_c = ((c_n1 << 12) + dc1 * p1_t) / (c_vis[node * cols + k] + dc1);
                 uint64_t w_nd = ((p1_r * p1_c) / p1_t) * 4096ull / p1_t;
-                uint64_t b = (((w_mag + w_nd) >> 1) * 16ull) / 13312;
+                uint64_t b = (((6 * w_mag + 2 * w_nd) >> 3) * 16ull) / 22528;
                 if (b > 15) b = 15;
-                CountNode* cn = &cw[b * 4 + node];
-                CountNode* cn2 = &c2[((uint32_t(b >> 2) << 4) | ctx2d_base) * 4 + node];
-                CountNode* cn3 = &c3[((uint32_t(b >> 2) << 5) | ctx3d_base) * 4 + node];
-                uint32_t p_tree = ProbCN(cn), p_2d = ProbCN(cn2), p_3d = ProbCN(cn3);
+                CountNode* cn = &cw[b * 8 + node];
+                CountNode* cn2 = &c2[((uint32_t(b >> 2) << 5) | ctx2d_base) * 8 + node];
+                uint32_t p_tree = ProbCN(cn), p_2d = ProbCN(cn2);
                 uint64_t p_t = (t_n0[node] * 2048ull + 8ull * p_tree) / (t_vis[node] + 8ull);
                 if (p_t < 1) p_t = 1;
                 uint64_t p_r = (uint64_t(r_n0[node]) * 2048ull + dr2 * p_t) / (r_vis[node] + dr2);
                 uint64_t p_c = (uint64_t(c_n0[node * cols + k]) * 2048ull + dc2 * p_t) / (c_vis[node * cols + k] + dc2);
                 uint64_t p_rc = (p_r * p_c) / p_t;
                 if (p_rc > 2047) p_rc = 2047;
-                uint64_t wt = 23u - kW2d[node];
-                int bit = dec.decode_p(uint32_t((wt * p_tree + kW2d[node] * p_2d + p_3d + 8u * p_rc) >> 5));
+                uint64_t p_grid = p_tree;
+                if (kWgr[node] > 0) {
+                  uint64_t poff_t = (t_off * 2048ull + 192ull * 768ull) / (t_nz + 192ull);
+                  if (poff_t < 1) poff_t = 1;
+                  uint64_t poff_r = (uint64_t(r_off) * 2048ull + dr2 * poff_t) / (r_nz + dr2);
+                  uint64_t poff_c = (uint64_t(c_off[k]) * 2048ull + dc2 * poff_t) / (c_nz[k] + dc2);
+                  uint64_t p_base = (p_tree + p_rc) >> 1;
+                  uint64_t off_p = ((2048ull - p_base) * poff_r / poff_t) * poff_c / poff_t;
+                  if (off_p > 2047) off_p = 2047;
+                  p_grid = 2048ull - off_p;
+                }
+                uint64_t wt = 32 - kW2d[node] - kWrc[node] - kWgr[node];
+                int bit = dec.decode_p(uint32_t((wt * p_tree + kW2d[node] * p_2d + kWrc[node] * p_rc + kWgr[node] * p_grid) >> 5));
                 UpdCN(cn, bit, 3071);
                 UpdCN(cn2, bit, 3071);
-                UpdCN(cn3, bit, 3071);
                 r_vis[node]++; c_vis[node * cols + k]++; t_vis[node]++;
                 if (!bit) { r_n0[node]++; c_n0[node * cols + k]++; t_n0[node]++; }
                 node = (node << 1) | uint32_t(bit);
               }
-              node = (node << 1) | uint32_t(node == 7);
+              if (gbit) node = (node << 1) | uint32_t(node == 7);
               uint32_t mag = node - 8;
-              prev2_mag = prev_mag;
               prev_mag = mag;
               int v = int(mag);
               if (mag) {
                 int st = cstate[k];
                 uint32_t ctx = (ps & 3u) | (((mag - 1u) >> 1) << 2) | (uint32_t(st & 3) << 4) | (uint32_t(st < 0) << 6);
-                int up_v = (r0 > 0) ? int(row[k - cols]) : 0;
+                int up_v = prev_row ? int(prev_row[k]) : 0;
                 int left_v = (k > 0) ? int(row[k - 1]) : 0;
                 uint32_t up_s = up_v == 0 ? 0u : (up_v < 0 ? 2u : 1u);
                 uint32_t lf_s = left_v == 0 ? 0u : (left_v < 0 ? 2u : 1u);
                 int c_sum = st >> 2;
-                uint32_t c_str = c_sum == 0 ? 0u : (c_sum < -12 ? 3u : (c_sum < 0 ? 2u : 1u));
+                uint32_t c_str = c_sum == 0 ? 0u : (c_sum < -128 ? 3u : (c_sum < 0 ? 2u : 1u));
                 uint32_t ctx2 = (lf_s & 3u) | ((up_s & 3u) << 2) | ((c_str & 3u) << 4) | (((mag - 1u) >> 1) << 6);
-                uint32_t r_pol = r_sbal == 0 ? 0u : (r_sbal < -8 ? 3u : (r_sbal < 0 ? 2u : 1u));
+                uint32_t r_pol = r_sbal == 0 ? 0u : (r_sbal < -12 ? 3u : (r_sbal < 0 ? 2u : 1u));
                 uint32_t ctx3 = (ps & 3u) | ((r_pol & 3u) << 2) | ((c_str & 3u) << 4) | ((up_s & 3u) << 6);
-                uint64_t ps_t = (t_pos * 2048ull + 64ull * 1024ull) / (T + 64ull);
+                uint64_t ps_t = (t_pos * 2048ull + 1536ull * 1024ull) / (T + 1536ull);
                 if (ps_t < 1) ps_t = 1;
-                uint64_t ps_r = (uint64_t(r_pos) * 2048ull + 192ull * ps_t) / (rs + 192ull);
-                uint64_t ps_c = (uint64_t(c_pos[k]) * 2048ull + 192ull * ps_t) / (cs[k] + 192ull);
+                uint64_t ps_r = (uint64_t(r_pos) * 2048ull + 384ull * ps_t) / (rs + 384ull);
+                uint64_t ps_c = (uint64_t(c_pos[k]) * 2048ull + 256ull * ps_t) / (cs[k] + 256ull);
                 uint64_t p_src = (ps_r * ps_c) / ps_t;
                 if (p_src > 2047) p_src = 2047;
-                int bit = dec.decode_p((11u * ProbCN(&sw[ctx]) + 6u * ProbCN(&s2[ctx2]) + 4u * ProbCN(&sr[ctx3]) + 11u * uint32_t(p_src)) >> 5);
+                int bit = dec.decode_p((13u * ProbCN(&sw[ctx]) + 7u * ProbCN(&s2[ctx2]) + 2u * ProbCN(&sr[ctx3]) + 10u * uint32_t(p_src)) >> 5);
                 UpdCN(&sw[ctx], bit, CNT_LIMIT_SIGN);
                 UpdCN(&s2[ctx2], bit, CNT_LIMIT_SIGN);
                 UpdCN(&sr[ctx3], bit, CNT_LIMIT_SIGN);
                 if (bit) v = -v;
                 ps = (ps << 1) | uint32_t(bit);
-                cstate[k] = ((st & ~3) + (v << 2)) | (bit + 1);
+                cstate[k] = ((st & ~3) + (v * 4)) | (bit + 1);
                 r_sbal += v;
+                r_nz++; c_nz[k]++; t_nz++;
                 if (!bit) { r_pos += mag; c_pos[k] += mag; t_pos += mag; }
+                if (mag < 7 && (mag & 1)) { r_off++; c_off[k]++; t_off++; }
               }
               row[k] = int8_t(v);
               rs += mag; cs[k] += mag; T += mag; N++;
@@ -806,7 +850,7 @@ WeightsFile LoadId(Reader& r, const char* path) {
                 int bit = dec.decode_cbit(&sw[ctx], CNT_LIMIT_SIGN);
                 if (bit) v = -v;
                 ps = (ps << 1) | uint32_t(bit);
-                cstate[k] = ((st & ~3) + (v << 2)) | (bit + 1);
+                cstate[k] = ((st & ~3) + (v * 4)) | (bit + 1);
               }
               row[k] = int8_t(v);
               rs += mag; cs[k] += mag; T += mag; N++;
@@ -831,8 +875,7 @@ WeightsFile LoadId(Reader& r, const char* path) {
             sc = static_cast<uint16_t*>(std::malloc(6 * 257 * 256 * sizeof(uint16_t)));
             if (m->last_f32_ci >= 0) {
               CopyWarmCN(c, m->f32hc[m->last_f32_ci], 5 * 256, 4);
-              const uint16_t* ps = m->f32hl_ci[m->last_f32_ci];
-              for (size_t u = 0; u < 6 * 257 * 256; u++) sc[u] = uint16_t((ps[u] + 1024) >> 1);
+              std::memcpy(sc, m->f32hl_ci[m->last_f32_ci], 6 * 257 * 256 * sizeof(uint16_t));
             } else {
               FrischCN(c, 5 * 256);
               Frisch16(sc, 6 * 257 * 256);
@@ -847,7 +890,12 @@ WeightsFile LoadId(Reader& r, const char* path) {
             b = static_cast<uint16_t*>(std::malloc(5 * 257 * 256 * sizeof(uint16_t)));
             if (m->last_bf16_ci >= 0) {
               const uint16_t* pb = m->bf16c[m->last_bf16_ci];
-              for (size_t u = 0; u < 5 * 257 * 256; u++) b[u] = uint16_t((pb[u] + 1024) >> 1);
+#if NEIF_TF1_WC5
+              for (size_t u = 0; u < 5 * 257 * 256; u++)
+                b[u] = uint16_t(in_A ? ((3u * pb[u] + 1024u) >> 2) : ((pb[u] + 1024) >> 1));
+#else
+              for (size_t u = 0; u < 5 * 257 * 256; u++) b[u] = uint16_t((3u * pb[u] + 1024u) >> 2);
+#endif
             } else {
               Frisch16(b, 5 * 257 * 256);
             }
@@ -892,13 +940,12 @@ WeightsFile LoadId(Reader& r, const char* path) {
             prev_hi = hi;
             uint16_t* s_ci = (f32 ? s_ci_base : s) + 256 + hi * 256;
             uint16_t* s_sub = s_ci + (jb + 1) * 257 * 256;
-            int s0 = f32 ? (hi ? 5 : 2) : 4;
-            int s1 = f32 ? (hi ? 8 : 2) : 5;
-            int nbits = 4;
+            int s0 = f32 ? (hi ? 5 : 1) : 3;
+            int s1 = f32 ? (hi ? 7 : 1) : 5;
             node = 1;
-            for (int bk = 0; bk < nbits; bk++) {
-              uint32_t pr = f32 ? ((3u * s_ci[node] + 10u * s_sub[node] + 3u * m->f32hl[256 + hi * 256 + node]) >> 4)
-                                : ((10u * s_ci[node] + 6u * s_sub[node]) >> 4);
+            for (int bk = 0; bk < 8; bk++) {
+              uint32_t pr = f32 ? ((4u * s_ci[node] + 10u * s_sub[node] + 2u * m->f32hl[256 + hi * 256 + node]) >> 4)
+                                : ((9u * s_ci[node] + 7u * s_sub[node]) >> 4);
               int bit = dec.decode_p(pr);
               int sh = node < 4 ? s0 : s1;
               Upd16(&s_ci[node], bit, sh);
@@ -906,7 +953,7 @@ WeightsFile LoadId(Reader& r, const char* path) {
               if (f32) Upd16(&m->f32hl[256 + hi * 256 + node], bit, sh);
               node = (node << 1) | uint32_t(bit);
             }
-            lo = (node - (1u << nbits)) << (8 - nbits);
+            lo = node - 256;
           } else {
             if (f32) {
               hi = dec.decode_ctree(hc + (j < 4 ? j : 4) * 256, 8, CNT_LIMIT_F32HC);
@@ -984,22 +1031,49 @@ WeightsFile WeightsFile::load_compressed(const char* path) {
   FILE* f = std::fopen(path, "rb");
   if (!f) msg_stop(206);
   std::fseek(f, 0, SEEK_END);
-  const size_t size = size_t(std::ftell(f));
+  const long sz = std::ftell(f);
+  if (sz < 24) {
+    std::fclose(f);
+    msg_stop(235);
+  }
+  const size_t size = size_t(sz);
   std::fseek(f, 0, SEEK_SET);
   uint8_t* buf = static_cast<uint8_t*>(std::malloc(size));
+  if (!buf) {
+    std::fclose(f);
+    msg_stop(235);
+  }
   const size_t n = std::fread(buf, 1, size, f);
   std::fclose(f);
+  if (n != size) msg_stop(235);
+#if NEIF_TF1_WC5
+  if (!std::memcmp(buf, "FX2TFWC5", 8) || !std::memcmp(buf, "FX2TFWC6", 8)) {
+    if (size < 13 || buf[12] != 0) msg_stop(235);
+    const size_t body = size - 13;
+    std::vector<uint8_t> tmp(16 + body, 0);
+    std::memcpy(tmp.data(), buf + 8, 4);   // n_tensors; nA = lenA = K = 0
+    std::memcpy(tmp.data() + 16, buf + 13, body);
+    std::free(buf);
+    Reader r{tmp.data(), tmp.size(), path};
+    return LoadId(r, path);
+  }
+#endif
   // The fingerprint of the container over the buffer the
   // reader decodes (it was a second read of the file in the engine)
 #if !NEIF_TF1_WC5
   unsigned long long h = 14695981039346656037ULL;
   for (size_t i = 0; i < n; i++) h = (h ^ buf[i]) * 1099511628211ULL;
-  if (h != 0xa5a51638c07d6970ULL)
+  if (h != 0x9eadded350fbaf1aULL)
     msg_stop(207)
 ;
 #endif
   Reader r{buf + 8, n - 8, path};   // behind the magic (fixed by the fingerprint)
+#if NEIF_TF1_WC5
+  const bool is_np2 = std::memcmp(buf, "FX2TFWN5", 8) && std::memcmp(buf, "FX2TFWN6", 8);
+  WeightsFile wf = LoadId(r, path, is_np2);
+#else
   WeightsFile wf = LoadId(r, path);
+#endif
   std::free(buf);
   return wf;
 }

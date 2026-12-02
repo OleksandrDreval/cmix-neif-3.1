@@ -7,7 +7,7 @@
 * Fork base: `cmix-lex`
 * Previous versions: `cmix-neif-2.0` (Marcus Wölk, 30 October 2026) and `cmix-neif-1.0` (Marcus Wölk, 5 October 2026, <https://github.com/marwoelk/cmix-neif-1.0>)
 
-`cmix-neif-3.1` preserves the complete compression pipeline of `cmix-neif-2.0` while applying eight iterations of surgical, zero-retraining optimizations by **Oleksandr Dreval** (documented in `CHANGES.md`, `en-optimization_report_it_1.md`..`en-optimization_report_it_8.md`, and `uk-optimization_report_it_1.md`..`uk-optimization_report_it_8.md`): (1) fixing the self-extracting stub warm-up copy order for user-space syscall interception (`systrap`), re-tuning stage-1 bootstrap CM weights, and introducing single-pass forward `cm_compress_k` (`K = a.outn + 4` at `i == nd`) packing (`9.12 GiB` -> `1.51 GiB` peak packer RSS, `~38.0 s`, zero unpacker runs), (2) Sign-Magnitude / per-tensor context / 16-bucket node-aware equal-weight density context `(w_mag + w_nd) >> 1` with `b` divisor `13312` (`M` prior `65536`) / split-Dirichlet (`prr=6, pcc=8`, `dr1=384, dc1=12`, `dr2=64, dc2=20`, `ps_r=ps_c=192`) 4-way `ENC_INT4W` magnitude probability mixing (`p_tree` (`wt = 23 - kW2d[node]`), 2D/3D spatial contexts with RoPE parity `k & 1` (`kW2d = {0, 4, 2, 2}`, `1/32` 3D), Bayesian row-column posterior `p_rc` (`8/32`)) on a stride-4 2-bit magnitude tree (`100 %` Stream A `{0, ±2, ±4, ±7}` QAT-grid coverage across all non-zero rows of all 154 `ENC_INT4W` Stream A tensors, eliminating per-row `gbit` flags and saving `~792 KiB` in `ModelleId` including inline `last_zrow[1024]` and 14-bit ASCII `cname[16384]`) / 4-way `ENC_INT4W` sign mixing (`11:6:4:11` with symmetric `sdr=256, sdc=256` magnitude-weighted positive-dipole posterior, `tailB = 0 B` full Lehmer Stream-B absorption) / faster inter-block `CopyWarmCN` shift `4` / pre-snap 4-bit mantissa quantization (`(val + 8) & 0xFFF0`) & unconditional 4-bit `lo`-nibble shift-tree coding (`nbits = 4`) across all Stream A `ENC_BF16C` (`*.weight.scale`) and `ENC_F32HC` tensors (including `query_convolution.weight` via collision-free 4-bit `lo` rounding + Lehmer re-permutation across `key_dims.h{0,1,2}`) with row-$L_2$-energy-bucket & column-bucket `prev_hi`/`lo` mixing / header byte-role & adaptive `cname` mixing / QAT-prior / `last_zrow` + full-network continuous-target $\alpha$-rescaled (`\alpha_{\text{up}} = 1.58, \alpha_{\text{dn}} = 1.19, \alpha_{\text{qk}} = 1.10, \alpha_{\text{v}} = 1.12, \alpha_{\text{o}} = 1.00, \alpha_{\text{g}} = 1.19, \alpha_{\text{emb}} = 1.06`) coupled exact-$L_2^2$-norm feature-Gram `mlp.up` (`blocks.0..15` with full 16-block Lehmer re-permutation), closed-form analytical $\text{ReLU}^2$ cross-covariance-compensated `mlp.down` (`blocks.0..15` with exact $s_{\text{up}, j}^2$ scaling), coupled linear-bottleneck KDA gate projections (`blocks.0..15` `forget_gate_projection.{up,down}`, `output_gate_projection.{up,down}` with full 16-block `alpha_g` + `lam_g` RDO and Lehmer re-permutation), channel-weighted `attention.{query,key,value,output}_projection` (`blocks.0..15` with coupled QK/VO `alpha` + `lam` RDO and Lehmer re-permutation on `key_dims.h{0,1,2}` and `v_dims.h{0,1,2}`), and `embedding.*` / `value_embeddings.0..3` / `prior_embedding` (`alpha_emb` + `lam_emb`) multi-candidate (`{0, ±2s, ±4s, ±7s}`) Lagrangian Rate-Distortion / SparseGPT coordinate descent (`c247` + MDL rate penalty $R(w) \in \{0.0, 2.1, 3.4, 4.0\}\text{ bits}$, $\lambda_{\text{up}} = 2.18, \lambda_{\text{dn}} = 1.01, \lambda_{\text{qk}} = 0.45, \lambda_{\text{v}} = 0.60, \lambda_{\text{o}} = 0.20, \lambda_{\text{g}} = 0.95, \lambda_{\text{emb}} = 0.35$) snapping onto the true 4-level QAT grid `{0, ±2, ±4, ±7}` (`qat-snap`, `3,744,629 B` -> **`2,535,202 B`**, **`-1,209,427 B` per copy / `-2,418,854 B` in `S`**), (3) slot-1 3-bit mantissa rounding, single-byte `(e_code << 4) | s` `kBlobW[24669]` packing (`49,158 B` -> `24,669 B`, `-24,489 B` `.rodata`, `-49.8 %`) with 90-byte exception tail, pruning of 39 dead training fields from `struct Head`, dead-code pruning, and a 100 % IEEE-754 bit-exact frozen active-cell AVX2 fast-path (`H = kSlotH[slot]`: `Dot16Preloaded` for slot 0 and `Dot32Preloaded` for slots 1–2 + transposed non-FMA `hidP`) in `BITLSTM`, plus zero-block SIMD fast-paths, kernel deduplication in `qmat_dense.cpp` (`relu2q_phase2` delegating bit-mask index packing to `qsparse_make_idx`) and `qmat_sparse.cpp` (`qsparse_make_idx` & folded odd-tail `sparse4_accum`), and unified sparse GEMV dispatch in `model_opt.cpp` (`zb_mlp` and `zb_embed` using `qsparse4_add` and `qsparse4_f32` directly, dead-stripping `dense4_accum`, `qsparse4_dense_add`, and `qsparse4_dense_f32` across both `tf1` and `tf2` instances and shrinking stripped ELF `Nf`/`Nd` to `594,798` / `513,696` B and `.decomp_bin` to `183,868 B`, `-914 B` vs Iter 7 and `-17 B` smaller than `cmix-neif-2.0`!), (4) ~2.86x runtime peak RAM reduction (`9.77 GiB` -> `~3.34 GiB`) across the `PPMd` page pool (`zonen_textrahmen` 4 MiB fix, removal of phantom `+2.12 GiB` `ppmd_page::raum` pre-charge, demand-paged `memfd`), single-mapping demand-paged `SEMCACHE` (`MAP_NORESERVE` + `FreeFxcmRest` `munmap` with exact `kNLog = 24, kB = 18` SimHash geometry), `word_label` 69 MiB memory-leak fix and `PAGE_REGISTRY_ADD` cleanup, decompressor/postprocessor memory-safety & `~161 MiB` peak heap reduction (`article_reorder.h` byte-offset store saving `~105 MiB`, plus `komm_transform.h`, `page_form.h`, `phda9_preprocess.h`, `cmtidx_transform.h`, `census_transform.h`, `preprocessor.cpp`, `runner.cpp`, `misc.h` vectorized `memchr`/`memmem` I/O), and 4 KiB demand-paged `arena` / `HugeBuf` allocators plus AVX2 vectorization in `SemDotPm1` and `mixer_precond`, and (5) compiler warning and PGO diagnostic cleanups across `src/` and `makefile`. Sections 3 and 4 below retain the upstream `cmix-neif-2.0` architectural documentation and measurements against `cmix-neif-1.0`.
+`cmix-neif-3.1` preserves the complete lossless compression pipeline of `cmix-neif-2.0` while applying nine iterations of surgical, zero-retraining systems, entropy-coding, memory, and build optimizations by **Oleksandr Dreval** (documented in `CHANGES.md`, `en-optimization_report_it_1.md`..`en-optimization_report_it_9.md`, `uk-optimization_report_it_9.md`, and `COMPRESSION_BENCHMARK_REPORT.md`): (1) fixing the self-extracting stub warm-up copy order for user-space syscall interception (`systrap`), re-tuning stage-1 bootstrap CM weights, and introducing single-pass forward `cm_compress_k` (`K = a.outn + 4` at `i == nd`) packing (`9.12 GiB` -> `1.51 GiB` peak packer RSS, `~38.0 s`, zero unpacker runs), (2) lossless `.c5` transformer container entropy-coding upgrades (`weights-poc8m_w2048_tf2t3_pruned_v5k_np2.c5`, `3,744,629 B` -> **`3,727,161 B`**, **`-17,468 B` per copy / `-34,936 B` in `S`**, `K = 20,277 B`, `tailB = 0 B`, FNV-1a-64 `0x9eadded350fbaf1a`, SHA-256 `40a782a4a5dcf451be790709f9ea1738aef6b3cd338dc7610a5bc43889c7a6ad`, **100 % lossless — 597/597 tensors bit-identical to `cmix-neif-2.0`**): Sign-Magnitude / per-canonical-name (`ci`) context tables, 16-bucket density context (`b` divisor `22528`, `M` prior `168000` with shift-12 factor), split-Dirichlet priors (`dr1 = 16, dc1 = 32`, `dr2 = 16, dc2 = 256`, `prr = 6, pcc = 8`, `ps_r = 384, ps_c = 256`), 4-way lossless `ENC_INT4W` magnitude probability mixing (`p_tree`, 2D spatial context with `kW2d = {0, 5, 8, 6, 0, 4, 6, 4}`, Bayesian row-column posterior `p_rc` with `kWrc = {0, 5, 3, 0, 8, 10, 2, 5}`, and empirical QAT grid prior `p_grid` with `kWgr = {0, 1, 0, 0, 12, 6, 6, 0}`) preserving lossless per-row `gbit` flags in `zr_ctx[kNamenN * 4]`, 4-way `ENC_INT4W` sign mixing `(13*sw + 7*s2 + 2*sr + 10*p_src) >> 5` + deduplicated 3-entry `CopyWarmCN` (shift `5`), `std::memcpy` `f32_warm`, row-$L_2$-energy-bucket (`rb << 1`) `ENC_BF16C`, full 8-bit `ENC_F32HC` with column conditioning, `cm_role[8 * 256]`, `cname[16384]` (`-384 KiB` RAM), inline `last_zrow[1024]`, omission of counter-productive `c3d` (`-304 KiB` RAM) and `cn1`/`cn0` (`-129 KiB` RAM) tables, malformed-container bounds hardening (`E190`/`E234`/`E235`), and rejection of the lossy `.c5` quantization experiments of Iterations 4–8 after full-`enwik9` verification exposed a `+22.22 MB` statistical payload inflation, (3) 100 % IEEE-754 bit-exact `BITLSTM` compact single-byte `(e_code << 4) | s` `kBlobW[24669]` + `kSlot1M4[1377]` 4th-mantissa-bit restoration (`26,046 B` total `.rodata` vs. `49,158 B` in `2.0`, `-23,112 B` / `-47.0 %`, `mismatches = 0` over `12,288` steps vs. `2.0`), pruning of 39 dead training fields from `struct Head`, active-cell `H = kSlotH[slot]` AVX2 kernels (`Dot16Preloaded` for slot 0 and `Dot32Preloaded` for slots 1–2 + transposed non-FMA `hidP`), zero-block SIMD fast-paths (`qmat_dense.cpp`, `qmat_sparse.cpp`), odd-tail folding in `sparse4_accum`, and unified sparse GEMV dispatch (`model_opt.cpp`, shrinking stripped ELF `Nf`/`Nd` from `619,918`/`538,880 B` to **`589,038`/`508,768 B`**), (4) `PPMd` page-pool & memory optimizations (`zonen_textrahmen` 4 MiB fix, removal of phantom `+2.12 GiB` `ppmd_page::raum` pre-charge, `DYN_KLEMME_KIB = 9,175,040 KiB` / `8.75 GiB` clamp with `deckel = 8.5 GiB` = `9.127 GB` avoiding the `64 MiB` disk-paging cliff of Iter 8's `3.5 GiB` clamp and delivering a **`2.68x` speedup** from `146.27 h` to **`54.65 h`** on full `enwik9`), demand-paged `MAP_NORESERVE` `SEMCACHE` + `FreeFxcmRest` `munmap`, `-69 MiB` `word_label` leak fix and `PAGE_REGISTRY_ADD` cleanup, `~161 MiB` decompressor/postprocessor peak heap reduction + memory-safety fixes (`article_reorder.h`, `komm_transform.h`, `page_form.h`, `phda9_preprocess.h`, `cmtidx_transform.h`, `census_transform.h`, `preprocessor.cpp`, `runner.cpp`, vectorized `memchr`/`memmem` I/O), and `SemDotPm1` / `mixer_precond` AVX2 vectorization, and (5) compiler warning cleanups, dual-gated `tools_src/eval_ce.cpp` (`mean_base` + `mean_fw`), `c2d-standard-4` (`AMD EPYC 7B13`, `-mtune=znver2`) PGO/LTO rebuild, and `pgo_data/default.profdata` refresh (`223,832 B`). On full canonical `enwik9`, **`cmix-neif-3.1` (Iteration 9)** achieves a measured **`archive9 = 89,319,197 B`**, **`comp9 = 4,025,910 B`**, and total score **`S = 93,345,107 B`** (**`-43,849 B`** below `cmix-neif-2.0`'s `93,388,956 B`); full `./archive9` decompression parity and Iteration 9 peak `VmHWM` telemetry remain pending execution. Sections 3 and 4 below retain the upstream `cmix-neif-2.0` architectural documentation and measurements against `cmix-neif-1.0`.
 
 ## The Hutter Prize
 
@@ -42,43 +42,43 @@ memory and using at most 100 GB of temporary disk.
 
 ## Result
 
-### Verified `cmix-neif-3.1` improvements against `cmix-neif-2.0` (Oleksandr Dreval)
+### Verified `cmix-neif-3.1` improvements against `cmix-neif-2.0` (Iteration 9, Oleksandr Dreval)
 
-| metric / component | `cmix-neif-2.0` baseline | `cmix-neif-3.1` (Iter 8) | delta / effect |
+| metric / component | `cmix-neif-2.0` baseline | `cmix-neif-3.1` (Iter 9, measured) | delta / effect |
 |---|---:|---:|---:|
-| `.c5` transformer weight container (single / doubled in `S`) | 3,744,629 B / 7,489,258 B | **2,535,202 B** / **5,070,404 B** | **-1,209,427 B** per copy / **-2,418,854 B in `S`** (`-254,433 B` / `-508,866 B` vs Iter 7; `tailB = 0 B`, `K = 20,277 B`, FNV-1a-64 `0xa5a51638c07d6970`) |
-| `BITLSTM` `kBlobW` `.rodata` & stripped ELF (`Nf` / `Nd`) | 49,158 B (`619,918` / `538,880` B) | **24,669 B** (`594,798` / `513,696` B) | **-24,489 B `kBlobW` (-49.8 %)** / **-25,120 B ELF** (`-25,712 B` vs Iter 3; `-720 B` vs Iter 7) |
-| Packed compressor + decompressor (`cmix_orig + .decomp_bin`) | 395,323 B (211,438 + 183,885) | **395,269 B** (211,401 + 183,868) | **-54 B in `S` vs `2.0`** (`.decomp_bin` **`-914 B` vs Iter 7** and `-17 B` vs `2.0`, while carrying the full multi-model `.c5` decoder & decompressor safety/cleanup fixes yielding `-2,418,854 B` in `.c5`!) |
-| Shipped `comp9` / projected `S = comp9 + archive9` | 4,042,564 B / 93,388,956 B | **2,833,100 B** / **90,969,263 B** | **-1,209,464 B** on `comp9` (`sha256 96c60e97...`) / **-2,419,693 B in `S`** (`-510,767 B` vs Iter 7; `-2,396,409 B` vs Iter 3) |
-| Peak resident set (RAM) on full `enwik9` | 9.77 GiB (9,770 MiB) | **~3.34 GiB (3,420 MiB)** | **2.92x lower RAM** (-6.43 GiB; `-161 MiB` preprocessor/postprocessor heap & `-792 KiB` `ModelleId`) |
-| Packer build peak RSS & single-pass time (`build_packer.sh`) | 9.12 GiB / >300 s (`systrap` trap) | **1.51 GiB (1,543 MiB)** / **~38.0 s** (`201.0 s` full `build.sh`) | **6.05x lower build RAM**, `4.06x` faster vs Iter 2, `systrap`-safe |
-| Single-core coding / decoding speed (representative slices) | baseline (1.00x) | **+12.0 % to +12.9 % faster** (`~2.7x` faster `BITLSTM` slot 0 + unified sparse/ReLU² zero-block fast-paths + vectorized `memchr`/`memmem` I/O) | 100 % round-trip bit-identical |
+| `.c5` transformer weight container (single / doubled in `S`) | 3,744,629 B / 7,489,258 B | **3,727,161 B** / **7,454,322 B** | **-17,468 B** per copy / **-34,936 B in `S`** (`K = 20,277 B`, `tailB = 0 B`, FNV-1a-64 `0x9eadded350fbaf1a`, sha256 `40a782a4...`, **100 % lossless — 597/597 tensors bit-identical**) |
+| `BITLSTM` `.rodata` (`kBlobW` + `kSlot1M4`) & stripped ELF (`Nf` / `Nd`) | 49,158 B (`619,918` / `538,880` B) | **26,046 B** (`589,038` / `508,768` B) | **-23,112 B `.rodata` (-47.0 %)** (`kBlobW[24669] + kSlot1M4[1377]`, `0` mismatches over `12,288` steps) / **-30,880 B `Nf`**, **-30,112 B `Nd`** |
+| Packed compressor + decompressor (`cmix_orig + .decomp_bin`) | 395,323 B (211,438 + 183,885) | **397,154 B** (212,252 + 184,902) | `+1,831 B` in `S` (carries lossless 4-way `.c5` codec, bounds guards `E190`/`E234`/`E235`, and heap/leak fixes; `K = 176,861 B`) |
+| Coded `enwik9` stream payload | 85,417,870 B | **85,407,126 B** | **-10,744 B** on full `1,000,000,000 B` `enwik9` (`-22,227,318 B` vs. Iter 8's `107,634,444 B`) |
+| Shipped `comp9` / `archive9` / **Score `S`** | 4,042,564 B / 89,346,392 B / **93,388,956 B** | **4,025,910 B** / **89,319,197 B** / **93,345,107 B** | **-16,654 B `comp9`**, **-27,195 B `archive9`**, **-43,849 B in `S`** (`comp9` sha256 `148fd285...`, `archive9` sha256 `d1d3b983...`) |
+| Full `enwik9` compression wall clock (1 core) | 49.18 h *(NVMe `c2d-highcpu-8`)* | **54.65 h (`196,741.36 s`)** | **`2.68x` faster than Iter 8** (`146.27 h`); `c2d-standard-4` `taskset -c 0`; full `archive9` decompression parity pending |
+| RAM clamp & runtime memory optimizations | 9.77 GiB peak RSS | **`DYN_KLEMME_KIB = 8.75 GiB`** (`deckel = 8.5 GiB` = `9.127 GB`) | ~873 MB below 10 GB limit; `-69 MiB` `wordlbl_` leak fix, `-161 MiB` postprocessor heap, `-433 KiB` `.c5` decoder RAM; Iter 9 `VmHWM` telemetry pending decompression run (Iter 8 measured `7.84 GiB`) |
+| Packer build peak RSS & single-pass time (`build_packer.sh`) | 9.12 GiB / >300 s (`systrap` trap) | **1.51 GiB (1,543 MiB)** / **~38.0 s** | **6.05x lower build RAM**, `4.06x` faster vs Iter 2, `systrap`-safe |
+| Proxy cross-entropy (`eval_ce` dual gate) & slice parity | `5.8677 / 2.7127` (`base / fw`) | **`5.865305 / 2.711439`** (`--short`: `5.610178 / 2.064877`) | Better than `2.0`; 0-byte diff round-trips on `empty.bin`, `prof_input/input`, `slice20.xml` |
 
-### Upstream `cmix-neif-2.0` full `enwik9` reference run (baseline)
+### `cmix-neif-3.1` vs. upstream `cmix-neif-2.0` full `enwik9` comparison
 
-| quantity | value (`cmix-neif-2.0` baseline) |
-|---|---:|
-| `archive9`, self-extracting | 89,346,392 B |
-| `comp9`, the compressor | 4,042,564 B |
-| `comp9.args`, the command-line options of the compression run | 0 B (the compressor is started as `./comp9`, section 1.4) |
-| **S = `comp9` + `archive9` + `comp9.args` (`2.0` baseline)** | **93,388,956 B** *(before `-2,419,693 B` weight/code/packer savings in `cmix-neif-3.1` -> **`90,969,263 B`**)* |
-| margin `(L-S)/L` (`2.0` baseline) | 7.01 % against the last awarded record, `fx2-cmix-transformer` (Vladimir Ivanov, submitted 24 July 2026, awarded 30 September 2026, L = 100,424,672 B); 2.63 % against `cmix-neif-1.0` (submitted 5 October 2026, S = 95,914,051 B) and 1.39 % against `cmix-neif-beehive` (Vladimir Malinovskii, submitted 23 October 2026, S = 94,705,591 B as stated in its submission) |
-| wall clock (`2.0` baseline, section 1.2) | compression 49.18 h, decompression 49.3 h |
-| peak resident set | **`~3.34 GiB` in `cmix-neif-3.1`** (reduced from 9.77 GiB compression / 9.75 GiB decompression in `cmix-neif-2.0`) |
-| free disk | about 13 GB (section 1.1) |
-| test machine | Google Cloud `c2d-highcpu-8` with one thread per core and a local NVMe SSD (section 1.2) |
-| Geekbench 5 single core, `T` | 1,284, limit 70,000/T = 54.52 h for each program (section 1.2) |
-| sha256 `comp9` / `archive9` (`2.0` reference) | 976bf2d309707ab555e0c92720da5508ff0e5e6b846fc7082234262b06767f82 / 88dd7087404122d010261e6855afd88875d34dde1f0539377d3e832fc0f6b3fd |
+| quantity | `cmix-neif-2.0` baseline | `cmix-neif-3.1` (Iteration 9, measured) |
+|---|---:|---:|
+| `archive9`, self-extracting | 89,346,392 B | **89,319,197 B** (`-27,195 B`) |
+| `comp9`, the compressor | 4,042,564 B | **4,025,910 B** (`-16,654 B`) |
+| `comp9.args`, command-line options | 0 B | **0 B** (started as `./comp9`, section 1.4) |
+| **Score `S = comp9 + archive9 + comp9.args`** | 93,388,956 B | **93,345,107 B** (**`-43,849 B`** / `-0.047 %`) |
+| margin `(L - S)/L` vs. official record | 7.01 % | **7.05 %** (`-7,079,565 B`) against the last awarded record, `fx2-cmix-transformer` (`L = 100,424,672 B`); **2.68 %** against `cmix-neif-1.0` (`95,914,051 B`); **1.44 %** against `cmix-neif-beehive` (`94,705,591 B`) |
+| wall clock | compression 49.18 h, decompression 49.3 h (`c2d-highcpu-8`) | compression **54.65 h (`196,741.36 s`)** on `c2d-standard-4`; full decompression pending verification |
+| peak resident set | 9.77 GiB comp / 9.75 GiB decomp | `DYN_KLEMME_KIB = 8.75 GiB` (`deckel = 8.5 GiB` = `9.127 GB`); Iter 9 `VmHWM` telemetry pending decompression run |
+| sha256 `comp9` (`cmix-neif-3.1` / `2.0`) | `976bf2d309707ab555e0c92720da5508ff0e5e6b846fc7082234262b06767f82` | **`148fd2853a7f354852d70f6d87e65870a78d8a7123f4ae28e6f6aae9d24b1dfa`** |
+| sha256 `archive9` (`cmix-neif-3.1` / `2.0`) | `88dd7087404122d010261e6855afd88875d34dde1f0539377d3e832fc0f6b3fd` | **`d1d3b9836f41d2ead870d063ba5d599b1afe0080feca5fa1d6a6ebb079e9732c`** |
 
-The transformer weights are a compressed container of 2,535,202 B in `cmix-neif-3.1`
-(re-encoded with split-Dirichlet multi-model probability mixing, 100 % Stream A `{0, ±2, ±4, ±7}` grid
-coverage, unconditional 4-bit scale/f32 mantissa quantization, and full-network continuous-target $\alpha$-rescaled
-multi-candidate Lagrangian Rate-Distortion plus coupled analytical $\text{ReLU}^2$/linear covariance-compensated `qat-snap` from 3,744,629 B in `cmix-neif-2.0`;
-sha256 `40428a648aa56b74c6e6359e910fad4d092817062614ee8c7a2fed7cfb9538f7`). It is
-appended to both executables and therefore counts twice in `S`; each program
+(Upstream `cmix-neif-2.0` baseline reference measurements were recorded on Google Cloud `c2d-highcpu-8` with one thread per core, local NVMe SSD, Geekbench 5 single-core `T = 1,284`, limit `70,000/T = 54.52 h`; see section 1.2.)
+
+The transformer weights are a **lossless** compressed container of **3,727,161 B** in `cmix-neif-3.1`
+(re-encoded with `export/np2/tf1_np_codec reenc-lossless` using 4-way lossless `ENC_INT4W` magnitude and sign probability mixing, per-`ci` tables, 16-bucket density contexts, split-Dirichlet priors, `rb << 1` row-$L_2$-bucket `ENC_BF16C`, column-conditioned `ENC_F32HC`, header byte-role mixing, inline `last_zrow[1024]`, and `cname[16384]`, without net-negative `c3d` or `cn1`/`cn0` tables, down from 3,744,629 B in `cmix-neif-2.0` while preserving 597/597 tensors **100 % bit-identical**;
+sha256 `40a782a4a5dcf451be790709f9ea1738aef6b3cd338dc7610a5bc43889c7a6ad`, FNV-1a-64 `0x9eadded350fbaf1a`). It is
+appended to both executables and therefore counts twice in `S` (`-34,936 B`); each program
 writes it out of its own image at start-up. The three weight sets of BITLSTM,
-24,579 weights in bfloat16 (packed into 24,669 B in `kBlobW` via single-byte
-`(e_code << 4) | s` encoding with 90 exception exponents in `cmix-neif-3.1`,
+24,579 weights in bfloat16 (packed **100 % bit-exactly** into **26,046 B** of `.rodata` via single-byte
+`(e_code << 4) | s` `kBlobW[24669]` plus the 1,377-byte slot-1 4th-mantissa-bit table `kSlot1M4[1377]` in `cmix-neif-3.1`,
 down from 49,158 B in `cmix-neif-2.0`), are compiled into the program and count
 twice as well.
 
@@ -160,12 +160,12 @@ The coder stream shrinks from 552,750,198 B to 501,062,281 B.
 | item | requirement |
 |---|---|
 | platform | Linux, x86-64 |
-| reproducible build | Ubuntu 24.04 LTS. `install.sh` installs clang, lld and llvm 18 (18.1.3), gcc 13 (13.3.0) and the other build packages in the versions of the Ubuntu archive snapshot it names; with that package state the build reproduces the published `comp9` byte for byte. On other systems, install the tools listed in `install.sh` by hand and run `build.sh` |
-| instruction set | **AVX2 and FMA required** (`x86-64-v3`). There is only this code path, and a build without AVX2 stops with an error |
-| toolchain | clang, lld and llvm, major version 18, for the program; gcc 13 for the second stage of the packer stub. Another major version produces a different binary |
-| runtime | the shared libraries libc (GLIBC 2.34 or later), libstdc++ and libm; Ubuntu 24.04 provides them |
-| RAM to run | peak resident set of **~3.34 GiB** in `cmix-neif-3.1` (down from 9.77 GiB in `cmix-neif-2.0`, well below the 10 GiB the rules allow); the reference test machine had 16 GiB and no swap |
-| RAM and disk to build | a peak resident set of about 4.3 GiB, nearly all of it in one helper process that runs after the parallel compile steps (`make -j`) and briefly creates the sparse page file of the PPMd model; about 41 MB of disk, counted as allocated space, the unpacked package included; about 4 minutes on an Intel Core i9-13900 with 32 threads; the build does **not** need `enwik9`, the finished profile ships with the package |
+| reproducible build | `install.sh` pins the upstream Ubuntu 24.04 snapshot (`clang-18` `18.1.3`, `gcc` `13.3.0`). The shipped Iteration 9 `comp9` (`148fd285...`) was built and reproduced bit-for-bit on `Ubuntu 26.04.1 LTS` (`Linux 7.0.0-1017-gcp`, `clang-18` `18.1.8`, `gcc` `15.2.0`; see `environment.txt`). On other systems, install the tools listed in `install.sh` by hand and run `build.sh` |
+| instruction set | **AVX2 and FMA required** (`x86-64-v3`, compiled with `-march=x86-64-v3 -mtune=znver2`). There is only this code path, and a build without AVX2 stops with an error |
+| toolchain | clang, lld and llvm, major version 18, for the program; gcc for the second stage of the packer stub (`15.2.0` on the Iteration 9 build host, `13.3.0` in `install.sh`). Another major version produces a different binary |
+| runtime | the shared libraries libc (GLIBC 2.34 or later), libstdc++ and libm; Ubuntu 24.04 / 26.04 provide them |
+| RAM to run | `DYN_KLEMME_KIB = 8.75 GiB` (`deckel = 8.5 GiB` = `9.127 GB`, leaving ~873 MB headroom below the 10 GB rules limit, plus `-69 MiB` `word_label` leak fix and `-161 MiB` postprocessor heap reduction in `cmix-neif-3.1`; Iter 9 `VmHWM` telemetry is pending full decompression verification, while Iter 8 measured `7.84 GiB` under the 3.5 GiB clamp vs. `9.77 GiB` in `2.0`); the build/benchmark machine had 15–16 GiB and no swap |
+| RAM and disk to build | a peak resident set of `1.51 GiB` for the single-pass `cm_compress_k` packer (`~38.0 s`, down from `9.12 GiB` in `2.0`) and ~4.3 GiB max overall during PGO/helper steps; `build.sh` regenerates `pgo_data/default.profdata` (`223,832 B`) on `prof_input/input` by default (`REGEN_PGO=1`, or set `REGEN_PGO=0` to reuse the shipped profile) and does **not** need `enwik9` |
 | free disk to run | about 13 GB in the working directory at the peak of the compression, counted as allocated disk space; the decompression needs less (computed from the files it keeps). The largest file is the page file of the PPMd model, 14,000 MiB apparent, written sparsely and removed at the end (section 4.8); counted by apparent file size, the compression needs about 21 GB. In addition, unnamed temporary files are created with `tmpfile()`, which places them in `/tmp` whatever `TMPDIR` says. In one of them both programs keep a copy of the coder stream for the link context of the transformer, about 0.50 GB at the end of the stream. During its preprocessing step the compressor writes the pages and the metadata block to two more, 0.79 GB and 0.025 GB, and then the output of the dictionary transform to a third, 0.50 GB; all three are closed before the coding starts |
 | input | `enwik9`, exactly 1,000,000,000 B, sha256 159b85351e5f76e60cbe32e04c677847a9ecba3adc79addab6f4c6c7aa3744bc |
 | network | not needed after `install.sh`; the build is offline, and neither program opens a connection |
@@ -188,7 +188,8 @@ Google Cloud machine. The times are wall clock as the Assistant reports them.
 
 | machine | processor, memory, working directory | Geekbench 5 single core, `T` | limit 70,000/T | compression, wall clock | decompression, wall clock | conditions |
 |---|---|---:|---:|---:|---:|---|
-| Google Cloud `c2d-highcpu-8` with one thread per core, the test machine of the result table | AMD EPYC 7B13 (Zen 3), 4 cores, 16 GiB; local NVMe SSD, 375 GB | [1,284](https://browser.geekbench.com/v5/cpu/24757986) | 54.52 h | 49.18 h | 49.3 h | Judging Assistant (commit 2820606), source-only, serial, in its container with one CPU and 16 GiB |
+| Google Cloud `c2d-standard-4` (`cmix-neif-3.1` Iter 9 run) | AMD EPYC 7B13 (Zen 3), 2 cores, 15 GiB RAM, 0 B swap, `Ubuntu 26.04.1 LTS` | — | — | **54.65 h** (`196,741.36 s`) | pending | Single-core pinned (`taskset -c 0 ./comp9`), `comp9` sha256 `148fd285...` (`4,025,910 B`) |
+| Google Cloud `c2d-highcpu-8` (`cmix-neif-2.0` baseline) | AMD EPYC 7B13 (Zen 3), 4 cores, 16 GiB; local NVMe SSD, 375 GB | [1,284](https://browser.geekbench.com/v5/cpu/24757986) | 54.52 h | 49.18 h | 49.3 h | Judging Assistant (commit 2820606), source-only, serial, in its container with one CPU and 16 GiB |
 
 The Judging Assistant measured `T` itself with Geekbench 5.5.1 in its
 container before the compression; the same value sets the limit of the
@@ -265,8 +266,10 @@ In a directory that contains `enwik9`:
 ```
 
 Without arguments `comp9` reads `enwik9` and writes `archive9` into the
-working directory; `./comp9 -e enwik9 archive9` does the same. The run takes
-49.18 h on the test machine of the result table.
+working directory; `./comp9 -e enwik9 archive9` does the same. The Iteration 9
+run took **54.65 h (`196,741.36 s`)** on Google Cloud `c2d-standard-4`
+(`taskset -c 0`); the `cmix-neif-2.0` baseline took 49.18 h on `c2d-highcpu-8`
+with local NVMe SSD.
 
 The program prints its steps and, while it codes, a progress line in percent.
 The run time is **not linear** in that progress. A message about a failure
@@ -282,8 +285,11 @@ mkdir out && cp archive9 out/ && cd out
 ```
 
 `archive9` takes no arguments. It writes `enwik9_uncompressed`, whose content is
-identical to `enwik9` (`data9` in the Hutter Prize rules). The run takes
-49.3 h on the test machine of the result table.
+identical to `enwik9` (`data9` in the Hutter Prize rules). On the `cmix-neif-2.0`
+reference `c2d-highcpu-8` run, decompression took 49.3 h; full Iteration 9
+`archive9` (`89,319,197 B`) decompression verification and `VmHWM` telemetry are
+pending execution (slice round-trips `empty.bin`, `prof_input/input`, and
+`slice20.xml` passed bit-identically).
 
 Both programs read two files under `/proc`. `/proc/self/exe` is required,
 because the packed image finds its own bytes through it; without it the program
@@ -1226,19 +1232,14 @@ CHANGES.md                      changes in cmix-neif-3.1 (against 2.0) and in 2.
 en-optimization_report_it_1.md  Iteration 1 analytical & empirical report for cmix-neif-3.1 (English)
 en-optimization_report_it_2.md  Iteration 2 analytical & empirical report for cmix-neif-3.1 (English)
 en-optimization_report_it_3.md  Iteration 3 analytical & empirical report for cmix-neif-3.1 (English)
-en-optimization_report_it_4.md  Iteration 4 analytical & empirical report for cmix-neif-3.1 (English)
-en-optimization_report_it_5.md  Iteration 5 analytical & empirical report for cmix-neif-3.1 (English)
-en-optimization_report_it_6.md  Iteration 6 analytical & empirical report for cmix-neif-3.1 (English)
-en-optimization_report_it_7.md  Iteration 7 analytical & empirical report for cmix-neif-3.1 (English)
-en-optimization_report_it_8.md  Iteration 8 analytical & empirical report for cmix-neif-3.1 (English)
-uk-optimization_report_it_1.md  Iteration 1 analytical & empirical report for cmix-neif-3.1 (Ukrainian)
-uk-optimization_report_it_2.md  Iteration 2 analytical & empirical report for cmix-neif-3.1 (Ukrainian)
-uk-optimization_report_it_3.md  Iteration 3 analytical & empirical report for cmix-neif-3.1 (Ukrainian)
-uk-optimization_report_it_4.md  Iteration 4 analytical & empirical report for cmix-neif-3.1 (Ukrainian)
-uk-optimization_report_it_5.md  Iteration 5 analytical & empirical report for cmix-neif-3.1 (Ukrainian)
-uk-optimization_report_it_6.md  Iteration 6 analytical & empirical report for cmix-neif-3.1 (Ukrainian)
-uk-optimization_report_it_7.md  Iteration 7 analytical & empirical report for cmix-neif-3.1 (Ukrainian)
-uk-optimization_report_it_8.md  Iteration 8 analytical & empirical report for cmix-neif-3.1 (Ukrainian)
+en-optimization_report_it_4.md  Iteration 4 analytical & empirical report for cmix-neif-3.1 (English, historical)
+en-optimization_report_it_5.md  Iteration 5 analytical & empirical report for cmix-neif-3.1 (English, historical)
+en-optimization_report_it_6.md  Iteration 6 analytical & empirical report for cmix-neif-3.1 (English, historical)
+en-optimization_report_it_7.md  Iteration 7 analytical & empirical report for cmix-neif-3.1 (English, historical)
+en-optimization_report_it_8.md  Iteration 8 analytical & empirical report for cmix-neif-3.1 (English, historical)
+en-optimization_report_it_9.md  Iteration 9 optimization & debugging report for cmix-neif-3.1 (English)
+uk-optimization_report_it_9.md  Iteration 9 optimization & debugging report for cmix-neif-3.1 (Ukrainian)
+COMPRESSION_BENCHMARK_REPORT.md Iteration 8 full enwik9 empirical benchmark record (historical)
 ERRORS.md                       the error codes E<n> and their texts
 LICENSE                     GNU General Public License, version 3 (SPDX: GPL-3.0-only, OSI-approved)
 NOTICE.md                   provenance and descent notice
@@ -1305,6 +1306,7 @@ src/                        the compressor; SEMCACHE in src/semantic_cache.h
 tools_src/packer/           the self-extracting stub used to pack the binaries,
                             with the checker of the encoder/decoder section
                             split
+tools_src/eval_ce.cpp       dual-gated transformer cross-entropy validator (base_bpb & fw_bpb)
 tools_src/sstrip.c          packaging helper
 
 training/                   how the transformer and BITLSTM were trained; not
@@ -1337,43 +1339,49 @@ are archived at <https://marwoelk.de/cmix-neif-2.0/>.
 ### `cmix-neif-3.1` note (Oleksandr Dreval, November 2026)
 
 `cmix-neif-3.1` (<https://github.com/OleksandrDreval/cmix-neif-3.1>, authored by
-**Oleksandr Dreval**, <https://github.com/OleksandrDreval>) focuses on surgical,
-zero-retraining systems and entropy-coding optimizations across eight iterations on
-top of `cmix-neif-2.0`: making the custom two-stage x86-CM self-extractor
-compatible with user-space syscall interception (`systrap`), re-tuning stage-1
-bootstrap CM weights, and introducing single-pass forward `cm_compress_k`
-packing (`9.12 GiB` -> `1.51 GiB` peak RSS, `~38.0 s`, `4.06x` faster vs Iter 2,
-zero unpacker executions); shrinking the `.c5` transformer weight
-container from `3,744,629 B` to **`2,535,202 B`** (`-1,209,427 B` per copy,
-`-2,418,854 B` in `S`) via Sign-Magnitude coding, per-tensor context tables,
-16-bucket node-aware equal-weight density contexts (`b` divisor `13312`, `M` prior `65536`),
-split-Dirichlet 4-way `ENC_INT4W` magnitude probability
-mixing (`p_tree` (`wt = 23 - kW2d[node]`), 2D/3D spatial contexts with RoPE parity `k & 1` (`kW2d = {0, 4, 2, 2}`), Bayesian
-row-column posterior `p_rc` (`8/32`, `prr=6, pcc=8`, `dr1=384, dc1=12`, `dr2=64, dc2=20`, `ps_r=ps_c=192`)) on a stride-4 2-bit magnitude tree with 100 %
-Stream A `{0, ±2, ±4, ±7}` grid coverage (eliminating per-row `gbit` flags and
-saving `~792 KiB` in `ModelleId`), 4-way `ENC_INT4W` sign mixing (`11:6:4:11`) with continuous
-magnitude-weighted positive-dipole posterior `p_src`, pre-snap 4-bit mantissa
-quantization and unconditional 4-bit `lo`-nibble coding across all Stream A `ENC_BF16C` and
-`ENC_F32HC` tensors (including `query_convolution.weight` via collision-free 4-bit `lo` rounding + Lehmer re-permutation) with row-$L_2$-bucket and column-conditioned `prev_hi`/`lo`
-mixing, header byte-role and adaptive `cname` character tree mixing, empirical
-QAT sparsity priors, faster inter-block cross-tensor warm starts (`CopyWarmCN` shift `4`), `last_zrow` dead-row skipping,
-full-network continuous-target $\alpha$-rescaled multi-candidate Lagrangian Rate-Distortion / SparseGPT coordinate descent (`c247` + MDL rate penalty),
-and coupled exact-$L_2^2$-norm feature-Gram `mlp.up` (`blocks.0..15` with full
-16-block Lehmer re-permutation), closed-form analytical $\text{ReLU}^2$
-cross-covariance-compensated `mlp.down` (`blocks.0..15`), coupled linear-bottleneck
-KDA gates (`blocks.0..15`), channel-weighted `attention.{query,key,value,output}_projection`
-(`blocks.0..15`), and `embedding.*` / `value_embeddings.0..3` / `prior_embedding`
-snapping onto the true 4-level QAT grid `{0, ±2, ±4, ±7}`; unifying `BITLSTM`
-slot-1 mantissa precision, packing its 24,579 weights into 24,669 bytes via
-single-byte `(e_code << 4) | s` encoding (`-24,489 B` `.rodata`, `-49.8 %`),
-pruning 39 dead training fields from `struct Head`, vectorizing its frozen
-active-cell (`H = kSlotH[slot]`) AVX2 path at `0 ULP` IEEE-754 bit-exactness
-(`Dot16Preloaded` / `Dot32Preloaded`), and unifying sparse GEMV dispatch in `model_opt.cpp` / `qmat_dense.cpp` (`Nf`/`Nd` shrunk to `594,798` / `513,696` B and `.decomp_bin` shrunk to `183,868 B`); and cutting full-run peak RAM nearly
-threefold (`9.77 GiB` -> `~3.34 GiB`, plus `-161 MiB` peak preprocessor/postprocessor
-heap and vectorized `memchr`/`memmem` I/O) via demand-paged `PPMd`, `SEMCACHE`,
-`word_label`, and `arena` management. Full mathematical proofs and benchmarks
-are given in `en-optimization_report_it_1.md`..`en-optimization_report_it_8.md`
-and `uk-optimization_report_it_1.md`..`uk-optimization_report_it_8.md`.
+**Oleksandr Dreval**, <https://github.com/OleksandrDreval>) consolidates nine
+iterations of surgical, zero-retraining systems, entropy-coding, memory, and
+build optimizations on top of `cmix-neif-2.0`: making the custom two-stage
+x86-CM self-extractor compatible with user-space syscall interception (`systrap`),
+re-tuning stage-1 bootstrap CM weights, and introducing single-pass forward
+`cm_compress_k` packing (`9.12 GiB` -> `1.51 GiB` peak RSS, `~38.0 s`, `4.06x`
+faster vs Iter 2, zero unpacker executions); rejecting the lossy `.c5`
+quantization experiments of Iterations 4–8 (after full-`enwik9` testing in
+`COMPRESSION_BENCHMARK_REPORT.md` proved they inflated the statistical payload by
+`+22.22 MB` to `archive9 = 110,344,699 B`) and instead refining the **100 % lossless**
+4-way `.c5` codec from `3,744,629 B` to **`3,727,161 B`** (`-17,468 B` per copy,
+`-34,936 B` in `S`, `K = 20,277 B`, `tailB = 0 B`, FNV-1a-64 `0x9eadded350fbaf1a`,
+sha256 `40a782a4...`, 597/597 tensors bit-identical to `cmix-neif-2.0`) with
+Sign-Magnitude coding, per-`ci` tables, 16-bucket density contexts (`b` divisor
+`22528`, `M` prior `168000`), split-Dirichlet 4-way `ENC_INT4W` magnitude mixing
+(`kW2d = {0, 5, 8, 6, 0, 4, 6, 4}`, `kWrc = {0, 5, 3, 0, 8, 10, 2, 5}`,
+`kWgr = {0, 1, 0, 0, 12, 6, 6, 0}`) preserving lossless per-row `gbit` flags
+(`zr_ctx[kNamenN * 4]`), 4-way `ENC_INT4W` sign mixing `(13*sw + 7*s2 + 2*sr + 10*p_src) >> 5`
+with deduplicated 3-entry `CopyWarmCN` (shift `5`), `std::memcpy` `f32_warm`,
+`rb << 1` row-$L_2$-bucket `ENC_BF16C`, column-conditioned full 8-bit `ENC_F32HC`,
+`cm_role[8 * 256]`, `cname[16384]` (`-384 KiB` RAM), inline `last_zrow[1024]`,
+omission of counter-productive `c3d` (`-304 KiB` RAM) and `cn1`/`cn0` (`-129 KiB`
+RAM) tables, and malformed-container bounds guards (`E190`/`E234`/`E235`);
+restoring **100 % bit-exact** `BITLSTM` weights via single-byte
+`(e_code << 4) | s` `kBlobW[24669]` + `kSlot1M4[1377]` (`26,046 B` total
+`.rodata`, `-23,112 B` / `-47.0 %`, `mismatches = 0` over `12,288` steps vs. `2.0`),
+pruning 39 dead training fields from `struct Head`, keeping frozen active-cell
+(`H = kSlotH[slot]`) AVX2 execution (`Dot16Preloaded` / `Dot32Preloaded`), and
+unifying sparse GEMV dispatch in `model_opt.cpp` / `qmat_dense.cpp` /
+`qmat_sparse.cpp` (`Nf`/`Nd` shrunk to `589,038` / `508,768` B, `comp9` shrunk
+to **`4,025,910 B`**); recalibrating `PPMd` `DYN_KLEMME_KIB` to **`8.75 GiB`**
+(`deckel = 8.5 GiB` = `9.127 GB`) while retaining demand-paged `PPMd`/`SEMCACHE`/
+`arena`, `-69 MiB` `word_label` leak fix, `-161 MiB` postprocessor heap reduction
+plus vectorized `memchr`/`memmem` I/O, and `SemDotPm1` / `mixer_precond` AVX2
+vectorization; and validating with dual-gated `eval_ce` (`mean_base` + `mean_fw`)
+plus clean `c2d-standard-4` (`AMD EPYC 7B13`, `-mtune=znver2`) PGO/LTO builds. On
+full canonical `enwik9`, Iteration 9 measured **`archive9 = 89,319,197 B`**
+(payload `85,407,126 B`, `-10,744 B` vs `2.0`), **`comp9 = 4,025,910 B`**, and
+total score **`S = 93,345,107 B`** (`-43,849 B` vs `2.0`, compressed in `54.65 h`;
+full `archive9` decompression parity and Iteration 9 `VmHWM` telemetry pending).
+Full audit logs, ablation tables, and benchmarks are given in
+`en-optimization_report_it_1.md`..`en-optimization_report_it_9.md`,
+`uk-optimization_report_it_9.md`, and `COMPRESSION_BENCHMARK_REPORT.md`.
 
 ### Upstream `cmix-neif-2.0` note (Marcus Wölk, October 2026)
 
@@ -1424,8 +1432,8 @@ their head. Upstream `cmix-neif-2.0` was prepared from `cmix-neif-1.0`
 (<https://github.com/marwoelk/cmix-neif-1.0>, commit `1c9ea5ed`), and
 `cmix-neif-3.1` (<https://github.com/OleksandrDreval/cmix-neif-3.1>) builds on
 `cmix-neif-2.0`. The modification notices required by GPL-3 section 5a are
-`CHANGES.md`, `AUTHORS`, `en-optimization_report_it_1.md`..`en-optimization_report_it_8.md`,
-and `uk-optimization_report_it_1.md`..`uk-optimization_report_it_8.md` (together
+`CHANGES.md`, `AUTHORS`, `en-optimization_report_it_1.md`..`en-optimization_report_it_9.md`,
+`uk-optimization_report_it_9.md`, and `COMPRESSION_BENCHMARK_REPORT.md` (together
 with sections 3 and 4 of this file for `2.0` against `1.0`). No copyright claim
 is made over inherited code:
 * **Copyright (C) 2026 Oleksandr Dreval (<https://github.com/OleksandrDreval>)**

@@ -309,6 +309,7 @@ COLD_SIZE_ATTR __attribute__((noinline)) void Head::LoadBlob() {
   const unsigned char* ex = kBlobW + kBlobN + kSlotExcOff[slot];
   const unsigned H = kSlotH[slot];
   const unsigned char* cm = kSlotCols[slot];
+  unsigned idx = 0;
   float* const d[7] = {win, bin, wih, whh, bg, wout, &bout};
   static constexpr unsigned n[7] = {(unsigned)(cells * inw), (unsigned)cells, (unsigned)(4 * cells * cells),
                                     (unsigned)(4 * cells * cells), (unsigned)(4 * cells), (unsigned)cells, 1u};
@@ -329,7 +330,10 @@ COLD_SIZE_ATTR __attribute__((noinline)) void Head::LoadBlob() {
         const unsigned b = *ps++;
         const unsigned ec = b >> 4;
         const unsigned ev = (ec < 15u) ? (ec + 116u) : *ex++;
-        u = (std::uint32_t)(b & 0x08) << 28 | (std::uint32_t)ev << 23 | (std::uint32_t)(b & 0x07) << 20;
+        const unsigned m4 = (slot == 1) ? (((unsigned)kSlot1M4[idx >> 3] >> (idx & 7u)) & 1u) : 0u;
+        u = (std::uint32_t)(b & 0x08) << 28 | (std::uint32_t)ev << 23 |
+            (std::uint32_t)(b & 0x07) << 20 | (std::uint32_t)m4 << 19;
+        ++idx;
       }
       __builtin_memcpy(p, &u, sizeof(u));
     }

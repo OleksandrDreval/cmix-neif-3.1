@@ -83,6 +83,7 @@ A message prints its code `E<n>`; a few messages in hot code also print the valu
 | E184 | config.ints mismatch |
 | E185 | config.kimi mismatch |
 | E187 | mmap failed |
+| E190 | weights_io: ENC_INT4W rows exceed last_zrow capacity (1024) |
 | E194 | model_opt: row out of range (token %d, prev %d/%d, match %d/%d, embedding rows %d) |
 | E195 | unsupported d_in |
 | E196 | relu2q epilogue requires d_in==192 |

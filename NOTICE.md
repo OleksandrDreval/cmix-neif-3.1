@@ -24,7 +24,7 @@ SPDX notice for **Oleksandr Dreval** (<https://github.com/OleksandrDreval>).
 | `cmix-lex`: the fork base, derived from `fx2-cmix` (Kaido Orav, Byron Knoll), with Kaido Orav's text model `fxcm_v26`; Hutter Prize 2026, awarded to Ibrahim Marcouch and Kaido Orav | Ibrahim Marcouch | GPL-3 |
 | **`cmix-neif-1.0`: the previous version of this entry**, on which this version is built (`github.com/marwoelk/cmix-neif-1.0`, commit `1c9ea5ed`); its changes against `cmix-lex` are listed in its `CHANGES.md` | Marcus Wölk | GPL-3 |
 | **`cmix-neif-2.0`**: the upstream Hutter Prize submission of 30 October 2026 (`SEMCACHE`, census transform, `cmix-neif-beehive` transformer integration, text-start and reversible rules, frozen 3-slot `BITLSTM`, and custom stage-1/stage-2 packer) | Marcus Wölk | GPL-3 |
-| **`cmix-neif-3.1`** (`github.com/OleksandrDreval/cmix-neif-3.1`): latest release — packer `systrap` warm-up fix, stage-1 bootstrap CM re-tuning, and single-pass forward `cm_compress_k` (`1.51 GiB` peak RSS, `~38.0 s`, zero unpacker runs); lossless `.c5` Sign-Magnitude / per-`ci` / split-Dirichlet 4-way `ENC_INT4W` magnitude probability mixing (`p_tree`, 2D/3D spatial contexts, Bayesian row-column posterior `p_rc`) on a stride-4 2-bit magnitude tree with 100 % Stream A `{0, ±2, ±4, ±7}` grid coverage (eliminating per-row `gbit` flags and saving `~792 KiB` in `ModelleId`) / 4-way `ENC_INT4W` sign mixing with magnitude-weighted positive-dipole posterior (`tailB = 0 B`) / pre-snap 4-bit mantissa quantization & unconditional 4-bit `lo`-nibble coding across all Stream A `ENC_BF16C` & `ENC_F32HC` tensors (including `query_convolution.weight` via collision-free 4-bit `lo` rounding + Lehmer re-permutation) with row-$L_2$-energy-bucket & column-bucket `prev_hi`/`lo` mixing / header byte-role & adaptive `cname` mixing / QAT-prior / cross-tensor warm-start / `last_zrow` + full-network continuous-target $\alpha$-rescaled multi-candidate Lagrangian Rate-Distortion / SparseGPT coordinate descent (`c247` + MDL rate penalty) and coupled `mlp.up`/`mlp.down` (`blocks.0..15` with full 16-block Lehmer re-permutation), KDA gate (`forget_gate_projection`, `output_gate_projection`), `attention.{query,key,value,output}_projection` (`blocks.0..15`), and `embedding.*` / `value_embeddings.0..3` / `prior_embedding` `{0, ±2, ±4, ±7}` QAT snapping with feature-Gram $G_{\text{up}}$ coordinate descent and analytical $\text{ReLU}^2$/linear cross-covariance compensation (`qat-snap`, `2,535,202 B`, `-2,418,854 B` in `S`); `BITLSTM` slot-1 mantissa rounding, single-byte `(e_code << 4) | s` `kBlobW[24669]` packing (`-24,489 B` `.rodata`, `-49.8 %`), active-cell `H = kSlotH[slot]` (`Dot16Preloaded` / `Dot32Preloaded`) 100 % bit-exact frozen AVX2 fast-path + dead-code pruning; `tf1` SIMD kernel deduplication and unified sparse GEMV dispatch (`Nf`/`Nd` `594,798`/`513,696 B`, `.decomp_bin` `183,868 B`); `PPMd` (`zonen_textrahmen` 4 MiB fix, phantom `raum` removal) + demand-paged `SEMCACHE` (`MAP_NORESERVE` + `FreeFxcmRest` `munmap`), `word_label` 69 MiB leak fix / `arena` ~2.92x RAM reduction, decompressor/postprocessor memory-safety & `~161 MiB` peak heap reduction (`article_reorder.h`, `komm_transform.h`, `page_form.h`, `phda9_preprocess.h`, `cmtidx_transform.h`, `census_transform.h`, `preprocessor.cpp`, `runner.cpp`, `misc.h` vectorized `memchr`/`memmem` I/O), and `SemDotPm1` / `mixer_precond` AVX2 vectorization; and build cleanliness | **Oleksandr Dreval** (<https://github.com/OleksandrDreval>) | GPL-3.0-only |
+| **`cmix-neif-3.1`** (`github.com/OleksandrDreval/cmix-neif-3.1`): latest release (Iteration 9) — packer `systrap` warm-up fix, stage-1 bootstrap CM re-tuning, single-pass forward `cm_compress_k` (`1.51 GiB` peak RSS, `~38.0 s`, zero unpacker runs), and packer bounds hardening; **100 % lossless** 4-way `.c5` Sign-Magnitude / per-`ci` / split-Dirichlet `ENC_INT4W` magnitude (`kW2d`, `kWrc`, `kWgr`) & sign (`13:7:2:10`) mixing codec with lossless per-row `gbit`, `rb << 1` `ENC_BF16C`, full 8-bit `ENC_F32HC`, `cm_role[8*256]`, `cname[16384]`, inline `last_zrow[1024]`, omission of net-negative `c3d` and `cn1`/`cn0` tables, and `E190`/`E234`/`E235` bounds guards (`weights-...c5` = `3,727,161 B`, `-17,468 B` per copy / `-34,936 B` in `S`, 597/597 tensors bit-identical to `2.0`); **100 % bit-exact** `BITLSTM` single-byte `(e_code << 4) | s` `kBlobW[24669]` + `kSlot1M4[1377]` packing (`26,046 B` `.rodata`, `-23,112 B` / `-47.0 %`, `0` mismatches over `12,288` steps), pruning of 39 dead fields from `struct Head`, active-cell `H = kSlotH[slot]` (`Dot16Preloaded` / `Dot32Preloaded`) AVX2 fast-path + dead-code pruning; `tf1` SIMD kernel deduplication and unified sparse GEMV dispatch (`Nf`/`Nd` `589,038`/`508,768 B`, `.decomp_bin` `184,902 B`, `comp9` `4,025,910 B`); `PPMd` (`zonen_textrahmen` 4 MiB fix, phantom `raum` removal, `DYN_KLEMME_KIB = 8.75 GiB` / `54.65 h` on full `enwik9`) + demand-paged `SEMCACHE` (`MAP_NORESERVE` + `FreeFxcmRest` `munmap`), `-69 MiB` `word_label` leak fix, `~161 MiB` decompressor/postprocessor heap reduction & memory-safety fixes (`article_reorder.h`, `komm_transform.h`, `page_form.h`, `phda9_preprocess.h`, `cmtidx_transform.h`, `census_transform.h`, `preprocessor.cpp`, `runner.cpp`, `misc.h` vectorized `memchr`/`memmem` I/O), and `SemDotPm1` / `mixer_precond` AVX2 vectorization; dual-gated `eval_ce` and `c2d-standard-4` PGO/LTO rebuild (measured full-`enwik9` `archive9 = 89,319,197 B`, **`S = 93,345,107 B`**, `-43,849 B` vs `2.0`; full decompression parity pending) | **Oleksandr Dreval** (<https://github.com/OleksandrDreval>) | GPL-3.0-only |
 | **`cmix-neif-beehive`** (`github.com/galqiwi/cmix-neif-beehive`, commit `92c07c0b`; a fork of `cmix-neif-1.0`): the architecture and training recipe of the transformer (attention residuals, one key and value head shared by all query heads, value embeddings, MLP width 1024, prior-logit head, weight rows of 2, 3 or 4 bits, quantization-aware training with a size term as the cool-down); the engine parts that implement them, adapted (`src/tf1/opt/attnres_mix.h`, the attention-residual reads, the depth mixture and the expansion of the shared key and value head with the value embeddings in `src/tf1/opt/model_opt.cpp`, the loader parts in `src/tf1/opt/arena_build.cpp`, the kernel of the shared key and value head in `src/tf1/opt/attn.cpp`, the prior-logit head in `src/tf1/opt/glue.cpp`); the prefetch depth of the dense kernels (`src/tf1/opt/qmat_dense.cpp`); the confidence of the transformer as context of a layer-0 mixer (`src/predictor.cpp`); the training scripts on which the trainer of this entry is built (`training/tf/3_train/tree/`, the export tools in `training/tf/3_train/export/`, each file naming its source file); the weights from which the training of the shipped transformer weights started | Vladimir Malinovskii | GPL-3 |
 | attention residuals (a softmax-weighted mixture of earlier sublayer outputs in place of the residual sum), *Attention Residuals*, arXiv 2603.15031, through `cmix-neif-beehive` | Kimi Team | - (a method) |
 | the online normalizer of the softmax, by which the engine evaluates the depth mixture of the attention residuals (`src/tf1/opt/model_opt.cpp`, `src/tf1/opt/attnres_mix.h`), through `cmix-neif-beehive` | M. Milakov, N. Gimelshein, *Online normalizer calculation for softmax* (2018, arXiv 1805.02867) | - (a method) |
@@ -126,24 +126,32 @@ as `cmix-neif-1.0` and then as `cmix-neif-2.0`, and subsequently optimized and
 released in November 2026 as **`cmix-neif-3.1`** by **Oleksandr Dreval**
 (<https://github.com/OleksandrDreval>, repository
 <https://github.com/OleksandrDreval/cmix-neif-3.1>, Copyright (C) 2026 Oleksandr
-Dreval, `GPL-3.0-only`; see `AUTHORS`, `CHANGES.md`, `en-optimization_report_it_1.md`..`en-optimization_report_it_8.md`,
-and `uk-optimization_report_it_1.md`..`uk-optimization_report_it_8.md`). The changes of `cmix-neif-2.0` concern
+Dreval, `GPL-3.0-only`; see `AUTHORS`, `CHANGES.md`, `en-optimization_report_it_1.md`..`en-optimization_report_it_9.md`,
+`uk-optimization_report_it_9.md`, and `COMPRESSION_BENCHMARK_REPORT.md`). The changes of `cmix-neif-2.0` concern
 the semantic cache SEMCACHE, the census pages and their metadata block, the
 start of the text and reversible rules on the page text, the pre-trained
 transformer and BITLSTM, the mixer and the PPMd model, and the packer of the
-archive; the latest modifications of `cmix-neif-3.1` by Oleksandr Dreval concern
-the `systrap`-safe self-extracting stub, stage-1 bootstrap CM re-tuning, and
-single-pass forward `cm_compress_k` packer (`1.51 GiB` peak RSS, `~38.0 s`), the
-`.c5` split-Dirichlet multi-model probability-mixed + 100 % Stream A `{0, ±2, ±4, ±7}` grid
-coverage + pre-snap 4-bit scale mantissa quantization + full-network continuous-target $\alpha$-rescaled
-coupled `mlp.up`/`mlp.down` (`blocks.0..15`), KDA gate (`forget_gate_projection`, `output_gate_projection`),
-`attention.{query,key,value,output}_projection`, and `embedding.*` / `value_embeddings`
-/ `prior_embedding` multi-candidate Lagrangian Rate-Distortion & analytical $\text{ReLU}^2$/linear covariance-compensated
-`qat-snap` weight codec and re-encoded `2,535,202 B` container (`tailB = 0 B`,
-`-2,418,854 B` in `S`, `-792 KiB` `ModelleId` RAM), 100 % IEEE-754 bit-exact frozen `BITLSTM` active-cell AVX2
-execution (`Dot16Preloaded` / `Dot32Preloaded`) with slot-1 rounding and
-single-byte `(e_code << 4) | s` `kBlobW[24669]` packing (`-24,489 B` `.rodata`),
-`tf1` SIMD kernel deduplication, zero-block fast-paths, and unified sparse GEMV dispatch (`model_opt.cpp`, `qmat_dense.cpp`, `qmat_sparse.cpp`, shrinking `.decomp_bin` to `183,868 B`),
-`PPMd` + demand-paged `SEMCACHE` / `word_label` / `arena` ~2.92x RAM reduction,
+archive; the Iteration 9 modifications of `cmix-neif-3.1` by Oleksandr Dreval concern
+the `systrap`-safe self-extracting stub, stage-1 bootstrap CM re-tuning,
+single-pass forward `cm_compress_k` packer (`1.51 GiB` peak RSS, `~38.0 s`), and
+packer bounds hardening; the **100 % lossless** 4-way `.c5` codec with
+Sign-Magnitude `ENC_INT4W`, per-`ci` tables, 16-bucket density context,
+split-Dirichlet magnitude mixing (`p_tree`, `p_2d`, `p_rc`, `p_grid`), lossless
+per-row `gbit`, 4-way sign mixing (`13:7:2:10`), `rb << 1` `ENC_BF16C`, full
+8-bit `ENC_F32HC`, header `cm_role` / `cname[16384]` / inline `last_zrow[1024]`,
+omission of net-negative `c3d` / `cn1` / `cn0`, and malformed-container bounds
+guards (`E190`/`E234`/`E235`) yielding `3,727,161 B` (`-34,936 B` in `S`, 597/597
+tensors bit-identical to `2.0`, after rejecting Iter 4–8 lossy quantization);
+**100 % bit-exact** frozen `BITLSTM` active-cell AVX2 execution
+(`Dot16Preloaded` / `Dot32Preloaded`) with single-byte `(e_code << 4) | s`
+`kBlobW[24669]` + `kSlot1M4[1377]` packing (`26,046 B` `.rodata`, `-23,112 B` / `-47.0 %`);
+`tf1` SIMD kernel deduplication, zero-block fast-paths, and unified sparse GEMV
+dispatch (`model_opt.cpp`, `qmat_dense.cpp`, `qmat_sparse.cpp`, shrinking
+stripped ELFs `Nf`/`Nd` to `589,038`/`508,768 B`, `.decomp_bin` `184,902 B`, and
+`comp9` to `4,025,910 B`); `PPMd` `DYN_KLEMME_KIB = 8.75 GiB` recalibration
+(`54.65 h` full `enwik9` compression vs `146.27 h` in Iter 8) + demand-paged
+`SEMCACHE` / `word_label` (`-69 MiB` leak fix) / `arena` memory management;
 decompressor/postprocessor memory-safety & `~161 MiB` peak heap reduction and
-vectorized `memchr`/`memmem` I/O fast-paths, SIMD kernels, and build cleanliness.
+vectorized `memchr`/`memmem` I/O fast-paths; dual-gated `eval_ce`; and clean
+`c2d-standard-4` PGO/LTO rebuilds achieving measured `archive9 = 89,319,197 B`
+and `S = 93,345,107 B` (`-43,849 B` vs `2.0`; full decompression parity pending).

@@ -22,7 +22,7 @@ The model, the start state, the chain and the export are described in sections
 | `export/export_v3_ar.py` | checkpoint to reference weight file (with the tensors of the attention residuals and the prior head) |
 | `export/export4/` | bf16 rounding, formats v3, v4 and v5, dead neurons, collapsed rows |
 | `export/np2/np2_container.py` | writer and reader of the container formats NP and NP2 in Python (NumPy, one core, a few minutes); `np <v5> <out> k fw np2 dead` writes the shipped container, `read <container> [<raw>]` decodes one |
-| `export/np2/tf1_np_codec.cpp` | the same writer in C++ (built in the development tree, `../../README.md` section 6) |
+| `export/np2/tf1_np_codec.cpp` | the same writer in C++ (extended in `cmix-neif-3.1` Iteration 9 with `reenc-lossless` producing the shipped `3,727,161 B` `.c5` container; built in the development tree, `../../README.md` section 6) |
 
 ```bash
 # the start state needs the container of cmix-neif-beehive in <W>/start/beehive.c4

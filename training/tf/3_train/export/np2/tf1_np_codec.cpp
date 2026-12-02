@@ -191,6 +191,10 @@ std::vector<Ent> load_ents(const char* path) {
     return out;
   }
   std::fclose(fp);
+  if (std::memcmp(magic, "FX2TFWC5", 8) && std::memcmp(magic, "FX2TFWC6", 8) &&
+      std::memcmp(magic, "FX2TFWN5", 8) && std::memcmp(magic, "FX2TFWN6", 8) &&
+      std::memcmp(magic, "FX2TFWP5", 8) && std::memcmp(magic, "FX2TFWP6", 8))
+    die("%s: expected FX2TFW01 or FX2TFW{C,N,P}{5,6} container (got %.8s)", path, magic);
   WeightsFile wf = WeightsFile::load_compressed(path);
   std::vector<Ent> out;
   auto push_ci = [&](int ci, int blk) {
@@ -365,7 +369,8 @@ uint8_t pick_encoding(const Ent& e, const std::map<std::string, const Ent*>& see
 
 // the value models of one stream (NP: stream A and stream B have one each)
 struct ValModels {
-  Models m{true};
+  bool in_A = true;
+  Models m{};
   std::vector<uint8_t> last_zrow;
   std::string last_int4_cn, last_bf16_cn, last_f32_cn;
   ValModels() {
@@ -380,7 +385,6 @@ struct ValModels {
   std::map<std::string, std::vector<CountNode>> zr_ctx;         // per canonical name, 2
   std::map<std::string, std::vector<CountNode>> cint4w_cn;      // per canonical name, 16 * 8
   std::map<std::string, std::vector<CountNode>> c2d_cn;         // per canonical name, 128 * 8
-  std::map<std::string, std::vector<CountNode>> c3d_cn;         // per canonical name, 128 * 8
   std::map<std::string, std::vector<CountNode>> sign_int4w_cn;  // per canonical name, 128
   std::map<std::string, std::vector<CountNode>> sign_2d_cn;     // per canonical name, 256
   std::map<std::string, std::vector<CountNode>> sign_rc_cn;     // per canonical name, 256
@@ -400,56 +404,83 @@ void encode_values(BinEncoder& E, ValModels& vm, const Ent& e, uint8_t enc,
     case ENC_INT4Q: {
       static const uint8_t kU7[5] = {0, 2, 5, 7, 9};
       static const uint8_t kU3[3] = {0, 7, 14};
-      static constexpr uint8_t kW2d[4] = {0, 4, 2, 2};
+      static constexpr uint8_t kW2d[8] = {0, 5, 8, 6, 0, 4, 6, 4};
+      static constexpr uint8_t kWrc[8] = {0, 5, 3, 0, 8, 10, 2, 5};
+      static constexpr uint8_t kWgr[8] = {0, 1, 0, 0, 12, 6, 6, 0};
       size_t R = e.rows(), C = e.cols();
       if (enc == ENC_INT4W) vm.last_zrow.assign(R, 0);
       else vm.last_zrow.clear();
       auto& zc_vec = vm.zr_ctx[cn];
-      if (zc_vec.empty()) zc_vec.resize(2);
+      if (zc_vec.empty()) zc_vec.resize(4);
+      int prev_g = 0;
       auto& cw = vm.cint4w_cn[cn];
       auto& c2 = vm.c2d_cn[cn];
-      auto& c3 = vm.c3d_cn[cn];
       auto& sw = vm.sign_int4w_cn[cn];
       auto& s2 = vm.sign_2d_cn[cn];
       auto& sr = vm.sign_rc_cn[cn];
-      if (cw.empty()) {
-        cw.resize(16 * 4);
-        c2.resize(64 * 4);
-        c3.resize(128 * 4);
+      const bool in_A = vm.in_A;
+      if (!in_A) {
+        if (cw.empty()) {
+          if (enc == ENC_INT4W) { cw.resize(12 * 8); sw.resize(128); }
+          if (!vm.last_int4_cn.empty() && enc == ENC_INT4W) {
+            auto& prev = vm.cint4w_cn[vm.last_int4_cn];
+            for (size_t u = 1; u < 12 * 8; u++) {
+              uint16_t g0 = prev[u].n0 >> 3, g1 = prev[u].n1 >> 3;
+              if ((u & 7) == 4 && g0 < 24) g0 = 24;
+              cw[u] = {uint16_t(g0 ? g0 : 1), uint16_t(g1 ? g1 : 1)};
+            }
+            auto& prev_s = vm.sign_int4w_cn[vm.last_int4_cn];
+            for (size_t u = 0; u < 128; u++) {
+              uint16_t g0 = prev_s[u].n0 >> 4, g1 = prev_s[u].n1 >> 4;
+              sw[u] = {uint16_t(g0 ? g0 : 1), uint16_t(g1 ? g1 : 1)};
+            }
+          } else {
+            for (size_t u = 0; u < cw.size(); u++)
+              cw[u] = {uint16_t((u & 7) == 4 ? 24 : ((u & 7) == 5 ? 4 : 1)), 1};
+          }
+        }
+      } else if (cw.empty()) {
+        cw.resize(16 * 8);
+        c2.resize(128 * 8);
         sw.resize(128);
         s2.resize(256);
         sr.resize(256);
+        for (size_t u = 0; u < 16 * 8; u++)
+          cw[u] = {uint16_t((u & 7) == 4 ? 24 : ((u & 7) == 5 ? 4 : 1)), 1};
+        for (size_t u = 0; u < 128 * 8; u++)
+          c2[u] = {uint16_t((u & 7) == 4 ? 24 : ((u & 7) == 5 ? 4 : 1)), 1};
         if (!vm.last_int4_cn.empty()) {
-          CopyWarmCN(cw.data() + 1, vm.cint4w_cn[vm.last_int4_cn].data() + 1, 16 * 4 - 1, 4);
-          CopyWarmCN(c2.data() + 1, vm.c2d_cn[vm.last_int4_cn].data() + 1, 64 * 4 - 1, 4);
-          CopyWarmCN(c3.data() + 1, vm.c3d_cn[vm.last_int4_cn].data() + 1, 128 * 4 - 1, 4);
-          CopyWarmCN(sw.data(), vm.sign_int4w_cn[vm.last_int4_cn].data(), 128, 4);
-          CopyWarmCN(s2.data(), vm.sign_2d_cn[vm.last_int4_cn].data(), 256, 4);
-          CopyWarmCN(sr.data(), vm.sign_rc_cn[vm.last_int4_cn].data(), 256, 4);
+          CopyWarmCN(cw.data() + 1, vm.cint4w_cn[vm.last_int4_cn].data() + 1, 16 * 8 - 1, 4);
+          for (size_t u = 4; u < 16 * 8; u += 8) if (cw[u].n0 < 24) cw[u].n0 = 24;
+          CopyWarmCN(c2.data() + 1, vm.c2d_cn[vm.last_int4_cn].data() + 1, 128 * 8 - 1, 4);
+          for (size_t u = 4; u < 128 * 8; u += 8) if (c2[u].n0 < 24) c2[u].n0 = 24;
+          CopyWarmCN(sw.data(), vm.sign_int4w_cn[vm.last_int4_cn].data(), 128, 5);
+          CopyWarmCN(s2.data(), vm.sign_2d_cn[vm.last_int4_cn].data(), 256, 5);
+          CopyWarmCN(sr.data(), vm.sign_rc_cn[vm.last_int4_cn].data(), 256, 5);
         }
-      } else if (enc == ENC_INT4W) {
-        CopyWarmCN(cw.data() + 1, cw.data() + 1, 16 * 4 - 1, 4);
-        CopyWarmCN(c2.data() + 1, c2.data() + 1, 64 * 4 - 1, 4);
-        CopyWarmCN(c3.data() + 1, c3.data() + 1, 128 * 4 - 1, 4);
+      } else if (enc == ENC_INT4W && in_A) {
+        CopyWarmCN(cw.data() + 1, cw.data() + 1, 16 * 8 - 1, 2);
+        CopyWarmCN(c2.data() + 1, c2.data() + 1, 128 * 8 - 1, 2);
       }
       if (enc == ENC_INT4W) vm.last_int4_cn = cn;
       std::vector<uint64_t> cs(C, 0);
       std::vector<int> cstate(C, 0);
-      std::vector<uint32_t> c_vis(4 * C, 0), c_n0(4 * C, 0);
-      std::vector<uint32_t> c_pos(C, 0);
-      uint64_t t_vis[4] = {0}, t_n0[4] = {0};
-      uint64_t t_pos = 0, tot_sq = 0;
+      std::vector<uint32_t> c_vis(8 * C, 0), c_n0(8 * C, 0);
+      std::vector<uint32_t> c_nz(C, 0), c_off(C, 0), c_pos(C, 0);
+      uint64_t t_vis[8] = {0}, t_n0[8] = {0};
+      uint64_t t_nz = 0, t_off = 0, t_pos = 0, tot_sq = 0;
       uint64_t n = 0, T = 0, N = 0;
       int prev = 0, prev_z = 0;
       for (size_t r = 0; r < R; r++) {
         const int8_t* row = reinterpret_cast<const int8_t*>(&e.data[r * C]);
+        const int8_t* prev_row = (r > 0) ? (row - C) : nullptr;
         bool zero = true;
         for (size_t c = 0; c < C; c++)
           if (row[c]) {
             zero = false;
             break;
           }
-        if (enc == ENC_INT4W) {
+        if (enc == ENC_INT4W && in_A) {
           CountNode* zc = &zc_vec[prev_z];
           uint32_t pz = (4u * ProbCN(&m.zrow) + 12u * ProbCN(zc)) >> 4;
           int zbit = zero ? 1 : 0;
@@ -464,6 +495,16 @@ void encode_values(BinEncoder& E, ValModels& vm, const Ent& e, uint8_t enc,
           if (enc == ENC_INT4W) vm.last_zrow[r] = 1;
           continue;
         }
+        int gbit = 0;
+        if (enc == ENC_INT4W && in_A) {
+          gbit = 1;
+          for (size_t c = 0; c < C; c++) {
+            int av = std::abs(int(row[c]));
+            if (av == 1 || av == 3 || av == 5 || av == 6) { gbit = 0; break; }
+          }
+          E.encode_cbit(&zc_vec[2 + prev_g], gbit, CNT_LIMIT_ZROW);
+          prev_g = gbit;
+        }
         int alpha = 0;
         if (enc == ENC_INT4Q) {
           int mx = 0;
@@ -476,34 +517,42 @@ void encode_values(BinEncoder& E, ValModels& vm, const Ent& e, uint8_t enc,
         uint64_t rs = 0, r_sq = 0;
         uint32_t ps = 0;
         int r_sbal = 0;
-        uint32_t r_vis[4] = {0}, r_n0[4] = {0};
-        uint32_t r_pos = 0;
-        uint32_t prev_mag = 0, prev2_mag = 0;
+        uint32_t r_vis[8] = {0}, r_n0[8] = {0};
+        uint32_t r_nz = 0, r_off = 0, r_pos = 0;
+        uint32_t prev_mag = 0;
         for (size_t k = 0; k < C; k++) {
           int v = row[k];
           uint64_t a = uint64_t(v < 0 ? -v : v);
-          if (enc == ENC_INT4W) {
-            if (a != 0 && a != 2 && a != 4 && a != 7) {
-              fprintf(stderr, "tf1_np_codec: invalid ENC_INT4W magnitude %u (not in {0,2,4,7})\n", unsigned(a));
-              std::exit(1);
-            }
-            uint64_t M = (T * 65536 + 16 * 65536) / (N + 16);
+          if (enc == ENC_INT4W && !in_A) {
+            uint64_t M = (T * 65536 + 16 * 190054) / (N + 16);
             if (M < 1) M = 1;
-            uint64_t rr = (rs * 65536 + 6 * M) / (k + 6);
-            uint64_t cc = (cs[k] * 65536 + 8 * M) / (n + 8);
+            uint64_t rr = (rs * 65536 + 16 * M) / (k + 16);
+            uint64_t cc = (cs[k] * 65536 + 40 * M) / (n + 40);
+            uint64_t b = (2 * rr * cc) / (M * 65536);
+            if (b > 11) b = 11;
+            E.encode_ctree(&cw[b * 8], 3, uint32_t(a), CNT_LIMIT_INT4W);
+            if (a) {
+              int bit = v < 0 ? 1 : 0;
+              int st = cstate[k];
+              uint32_t ctx = (ps & 3u) | (((uint32_t(a) - 1u) >> 1) << 2) | (uint32_t(st & 3) << 4) | (uint32_t(st < 0) << 6);
+              E.encode_cbit(&sw[ctx], bit, CNT_LIMIT_SIGN);
+              ps = (ps << 1) | uint32_t(bit);
+              cstate[k] = ((st & ~3) + (v * 4)) | (bit + 1);
+            }
+          } else if (enc == ENC_INT4W) {
+            uint64_t M = (T * 65536 + 12 * 168000) / (N + 12);
+            if (M < 1) M = 1;
+            uint64_t rr = (rs * 65536 + 16 * M) / (k + 16);
+            uint64_t cc = (cs[k] * 65536 + 24 * M) / (n + 24);
             uint64_t w_mag = (rr * cc / M) >> 4;
-            uint32_t up_mag = (r > 0) ? uint32_t(std::abs(int(row[k - C]))) : 0;
-            uint32_t dg_mag = (r > 0 && k > 0) ? uint32_t(std::abs(int(row[k - C - 1]))) : 0;
-            uint32_t ur_mag = (r > 0 && k + 1 < C) ? uint32_t(std::abs(int(row[k - C + 1]))) : 0;
+            uint32_t up_mag = prev_row ? uint32_t(std::abs(int(prev_row[k]))) : 0;
             uint32_t pm_bin = prev_mag == 0 ? 0 : (prev_mag <= 2 ? 1 : (prev_mag <= 4 ? 2 : 3));
             uint32_t um_bin = up_mag == 0 ? 0 : (up_mag <= 2 ? 1 : (up_mag <= 4 ? 2 : 3));
-            uint32_t ctx2d_base = (pm_bin << 2) | um_bin;
-            uint32_t ctx3d_base = (pm_bin << 3) | ((prev2_mag > 0 ? 1u : 0u) << 2) |
-                                  (((dg_mag + ur_mag) > 0 ? 1u : 0u) << 1) | (up_mag > 0 ? 1u : 0u);
+            uint32_t ctx2d_base = ((pm_bin << 2) | um_bin) * 2 + uint32_t(gbit);
             uint32_t node = 1;
-            for (int bit_k = 2; bit_k >= 1; bit_k--) {
+            for (int bit_k = 2; bit_k >= gbit; bit_k--) {
               int bit = (uint32_t(a) >> bit_k) & 1;
-              constexpr uint64_t dr1 = 384, dc1 = 12, dr2 = 64, dc2 = 20;
+              constexpr uint64_t dr1 = 16, dc1 = 32, dr2 = 16, dc2 = 256;
               uint64_t t_n1 = t_vis[node] - t_n0[node];
               uint64_t r_n1 = r_vis[node] - r_n0[node];
               uint64_t c_n1 = c_vis[node * C + k] - c_n0[node * C + k];
@@ -512,63 +561,72 @@ void encode_values(BinEncoder& E, ValModels& vm, const Ent& e, uint8_t enc,
               uint64_t p1_r = ((r_n1 << 12) + dr1 * p1_t) / (r_vis[node] + dr1);
               uint64_t p1_c = ((c_n1 << 12) + dc1 * p1_t) / (c_vis[node * C + k] + dc1);
               uint64_t w_nd = ((p1_r * p1_c) / p1_t) * 4096ull / p1_t;
-              uint64_t w_comb = (w_mag + w_nd) >> 1;
-              uint64_t b = (w_comb * 16ull) / 13312;
+              uint64_t w_comb = (6 * w_mag + 2 * w_nd) >> 3;
+              uint64_t b = (w_comb * 16ull) / 22528;
               if (b >= 16) b = 15;
-              uint32_t ctx2d = (uint32_t(b >> 2) << 4) | ctx2d_base;
-              uint32_t ctx3d = (uint32_t(b >> 2) << 5) | ctx3d_base;
-              CountNode* cn_n = &cw[b * 4 + node];
-              CountNode* cn2 = &c2[ctx2d * 4 + node];
-              CountNode* cn3 = &c3[ctx3d * 4 + node];
-              uint32_t p_tree = ProbCN(cn_n), p_2d = ProbCN(cn2), p_3d = ProbCN(cn3);
+              uint32_t ctx2d = (uint32_t(b >> 2) << 5) | ctx2d_base;
+              CountNode* cn_n = &cw[b * 8 + node];
+              CountNode* cn2 = &c2[ctx2d * 8 + node];
+              uint32_t p_tree = ProbCN(cn_n), p_2d = ProbCN(cn2);
               uint64_t p_t = (t_n0[node] * 2048ull + 8ull * p_tree) / (t_vis[node] + 8ull);
               if (p_t < 1) p_t = 1;
               uint64_t p_r = (uint64_t(r_n0[node]) * 2048ull + dr2 * p_t) / (r_vis[node] + dr2);
               uint64_t p_c = (uint64_t(c_n0[node * C + k]) * 2048ull + dc2 * p_t) / (c_vis[node * C + k] + dc2);
               uint64_t p_rc = (p_r * p_c) / p_t;
               if (p_rc > 2047) p_rc = 2047;
-              uint64_t wt = 23u - kW2d[node];
-              uint32_t p_final = uint32_t((wt * p_tree + kW2d[node] * p_2d + p_3d + 8u * p_rc) >> 5);
+              uint64_t p_grid = p_tree;
+              if (kWgr[node] > 0) {
+                uint64_t poff_t = (t_off * 2048ull + 192ull * 768ull) / (t_nz + 192ull);
+                if (poff_t < 1) poff_t = 1;
+                uint64_t poff_r = (uint64_t(r_off) * 2048ull + dr2 * poff_t) / (r_nz + dr2);
+                uint64_t poff_c = (uint64_t(c_off[k]) * 2048ull + dc2 * poff_t) / (c_nz[k] + dc2);
+                uint64_t p_base = (p_tree + p_rc) >> 1;
+                uint64_t off_Portion = ((2048ull - p_base) * poff_r / poff_t) * poff_c / poff_t;
+                if (off_Portion > 2047) off_Portion = 2047;
+                p_grid = 2048ull - off_Portion;
+              }
+              uint64_t wt = 32 - kW2d[node] - kWrc[node] - kWgr[node];
+              uint32_t p_final = uint32_t((wt * p_tree + kW2d[node] * p_2d + kWrc[node] * p_rc + kWgr[node] * p_grid) >> 5);
               E.encode_p(p_final, bit);
               UpdCN(cn_n, bit, 3071);
               UpdCN(cn2, bit, 3071);
-              UpdCN(cn3, bit, 3071);
               r_vis[node]++; c_vis[node * C + k]++; t_vis[node]++;
               if (!bit) { r_n0[node]++; c_n0[node * C + k]++; t_n0[node]++; }
               node = (node << 1) | uint32_t(bit);
             }
-            node = (node << 1) | uint32_t(node == 7);
-            prev2_mag = prev_mag;
+            if (gbit) node = (node << 1) | uint32_t(node == 7);
             prev_mag = uint32_t(a);
             if (a) {
               int bit = v < 0 ? 1 : 0;
               int st = cstate[k];
               uint32_t ctx = (ps & 3u) | (((uint32_t(a) - 1u) >> 1) << 2) | (uint32_t(st & 3) << 4) | (uint32_t(st < 0) << 6);
-              int up_v = (r > 0) ? int(row[k - C]) : 0;
+              int up_v = prev_row ? int(prev_row[k]) : 0;
               int left_v = (k > 0) ? int(row[k - 1]) : 0;
               uint32_t up_s = up_v == 0 ? 0u : (up_v < 0 ? 2u : 1u);
               uint32_t lf_s = left_v == 0 ? 0u : (left_v < 0 ? 2u : 1u);
               int c_sum = st >> 2;
-              uint32_t c_str = c_sum == 0 ? 0u : (c_sum < -12 ? 3u : (c_sum < 0 ? 2u : 1u));
+              uint32_t c_str = c_sum == 0 ? 0u : (c_sum < -128 ? 3u : (c_sum < 0 ? 2u : 1u));
               uint32_t ctx2 = (lf_s & 3u) | ((up_s & 3u) << 2) | ((c_str & 3u) << 4) | (((uint32_t(a) - 1u) >> 1) << 6);
-              uint32_t r_pol = r_sbal == 0 ? 0u : (r_sbal < -8 ? 3u : (r_sbal < 0 ? 2u : 1u));
+              uint32_t r_pol = r_sbal == 0 ? 0u : (r_sbal < -12 ? 3u : (r_sbal < 0 ? 2u : 1u));
               uint32_t ctx3 = (ps & 3u) | ((r_pol & 3u) << 2) | ((c_str & 3u) << 4) | ((up_s & 3u) << 6);
               uint32_t p1 = ProbCN(&sw[ctx]), p2 = ProbCN(&s2[ctx2]), p3 = ProbCN(&sr[ctx3]);
-              uint64_t ps_t = (t_pos * 2048ull + 64ull * 1024ull) / (T + 64ull);
+              uint64_t ps_t = (t_pos * 2048ull + 1536ull * 1024ull) / (T + 1536ull);
               if (ps_t < 1) ps_t = 1;
-              uint64_t ps_r = (uint64_t(r_pos) * 2048ull + 192ull * ps_t) / (rs + 192ull);
-              uint64_t ps_c = (uint64_t(c_pos[k]) * 2048ull + 192ull * ps_t) / (cs[k] + 192ull);
+              uint64_t ps_r = (uint64_t(r_pos) * 2048ull + 384ull * ps_t) / (rs + 384ull);
+              uint64_t ps_c = (uint64_t(c_pos[k]) * 2048ull + 256ull * ps_t) / (cs[k] + 256ull);
               uint64_t p_src = (ps_r * ps_c) / ps_t;
               if (p_src > 2047) p_src = 2047;
-              uint32_t psign = (11u * p1 + 6u * p2 + 4u * p3 + 11u * uint32_t(p_src)) >> 5;
+              uint32_t psign = (13u * p1 + 7u * p2 + 2u * p3 + 10u * uint32_t(p_src)) >> 5;
               E.encode_p(psign, bit);
               UpdCN(&sw[ctx], bit, CNT_LIMIT_SIGN);
               UpdCN(&s2[ctx2], bit, CNT_LIMIT_SIGN);
               UpdCN(&sr[ctx3], bit, CNT_LIMIT_SIGN);
               ps = (ps << 1) | uint32_t(bit);
-              cstate[k] = ((st & ~3) + (v << 2)) | (bit + 1);
+              cstate[k] = ((st & ~3) + (v * 4)) | (bit + 1);
               r_sbal += v;
+              r_nz++; c_nz[k]++; t_nz++;
               if (!bit) { r_pos += uint32_t(a); c_pos[k] += uint32_t(a); t_pos += uint32_t(a); }
+              if (a < 7 && (a & 1)) { r_off++; c_off[k]++; t_off++; }
             }
           } else {
             uint64_t M = (T * 65536 + 64 * 190054) / (N + 64);
@@ -590,7 +648,7 @@ void encode_values(BinEncoder& E, ValModels& vm, const Ent& e, uint8_t enc,
           r_sq += a * a;
         }
         n++;
-        if (enc == ENC_INT4W) {
+        if (enc == ENC_INT4W && in_A) {
           tot_sq += r_sq;
           uint64_t mean_sq = tot_sq / n;
           if (mean_sq < 1) mean_sq = 1;
@@ -603,16 +661,22 @@ void encode_values(BinEncoder& E, ValModels& vm, const Ent& e, uint8_t enc,
     case ENC_F32HI:
     case ENC_F32HC:
     case ENC_BF16C: {
+      const bool in_A = vm.in_A;
       bool f32 = enc != ENC_BF16C;
       std::vector<uint16_t>* s = &m.f32hl;
       CountNode* bhi = nullptr;
       if (!f32) {
         auto& t = vm.bf16c[cn];
+        const size_t tsz = (in_A ? 5 : 1) * 257 * 256;
         if (t.empty()) {
-          t.assign(5 * 257 * 256, 1024);
+          t.assign(tsz, 1024);
           if (!vm.last_bf16_cn.empty()) {
             auto& pt = vm.bf16c[vm.last_bf16_cn];
-            for (size_t u = 0; u < 5 * 257 * 256; u++) t[u] = uint16_t((pt[u] + 1024) >> 1);
+            if (in_A) {
+              for (size_t u = 0; u < tsz; u++) t[u] = uint16_t((3u * uint32_t(pt[u]) + 1024u) >> 2);
+            } else {
+              for (size_t u = 0; u < tsz; u++) t[u] = uint16_t((pt[u] + 1024) >> 1);
+            }
           }
         }
         auto& th = vm.bf16c_hi[cn];
@@ -636,20 +700,22 @@ void encode_values(BinEncoder& E, ValModels& vm, const Ent& e, uint8_t enc,
         auto& fc = vm.f32hl_ci[cn];
         if (c.empty()) {
           c.resize(5 * 256);
-          fc.assign(6 * 257 * 256, 1024);
+          if (in_A) fc.assign(6 * 257 * 256, 1024);
           if (!vm.last_f32_cn.empty()) {
             auto& pc = vm.f32hc[vm.last_f32_cn];
             for (size_t u = 0; u < 5 * 256; u++) {
               uint16_t g0 = pc[u].n0 >> 4, g1 = pc[u].n1 >> 4;
               c[u] = {uint16_t(g0 ? g0 : 1), uint16_t(g1 ? g1 : 1)};
             }
-            auto& pfc = vm.f32hl_ci[vm.last_f32_cn];
-            for (size_t u = 0; u < 6 * 257 * 256; u++) fc[u] = uint16_t((pfc[u] + 1024) >> 1);
+            if (in_A) {
+              auto& pfc = vm.f32hl_ci[vm.last_f32_cn];
+              std::memcpy(fc.data(), pfc.data(), 6 * 257 * 256 * sizeof(uint16_t));
+            }
           }
         }
         vm.last_f32_cn = cn;
         hc = c.data();
-        s = &fc;
+        if (in_A) s = &fc;
       }
       const size_t rows = e.rows(), cols = e.cols();
       uint32_t prev_hi = 126;
@@ -668,7 +734,7 @@ void encode_values(BinEncoder& E, ValModels& vm, const Ent& e, uint8_t enc,
           v = u;
         }
         uint32_t hi = v >> 8, lo = v & 0xFF;
-        if (hc || bhi) {
+        if (in_A && (hc || bhi)) {
           size_t jb = f32 ? (j < 4 ? j : 4) : ((i < vm.last_zrow.size()) ? (vm.last_zrow[i] >> 1) : 0);
           uint32_t phi = (f32 && cols == 4) ? prev_col_hi[jb] : prev_hi;
           CountNode* hc1 = f32 ? (hc + jb * 256) : bhi;
@@ -691,14 +757,13 @@ void encode_values(BinEncoder& E, ValModels& vm, const Ent& e, uint8_t enc,
           prev_hi = hi;
           uint16_t* s_ci = &(*s)[256 + hi * 256];
           uint16_t* s_sub = s_ci + (jb + 1) * 257 * 256;
-          int s0 = f32 ? (hi ? 5 : 2) : 4;
-          int s1 = f32 ? (hi ? 8 : 2) : 5;
-          int nbits = 4;
+          int s0 = f32 ? (hi ? 5 : 1) : 3;
+          int s1 = f32 ? (hi ? 7 : 1) : 5;
           node = 1;
-          for (int bk = 7; bk >= 8 - nbits; bk--) {
+          for (int bk = 7; bk >= 0; bk--) {
             int bit = (lo >> bk) & 1;
-            uint32_t p = f32 ? ((3u * s_ci[node] + 10u * s_sub[node] + 3u * m.f32hl[256 + hi * 256 + node]) >> 4)
-                             : ((10u * s_ci[node] + 6u * s_sub[node]) >> 4);
+            uint32_t p = f32 ? ((4u * s_ci[node] + 10u * s_sub[node] + 2u * m.f32hl[256 + hi * 256 + node]) >> 4)
+                             : ((9u * s_ci[node] + 7u * s_sub[node]) >> 4);
             E.encode_p(p, bit);
             int sh = node < 4 ? s0 : s1;
             Upd16(&s_ci[node], bit, sh);
@@ -707,8 +772,14 @@ void encode_values(BinEncoder& E, ValModels& vm, const Ent& e, uint8_t enc,
             node = (node << 1) | uint32_t(bit);
           }
         } else {
-          E.encode_tree(s->data(), 8, hi);
-          if (++j == cols) j = 0;
+          if (hc) {
+            E.encode_ctree(hc + (j < 4 ? j : 4) * 256, 8, hi, CNT_LIMIT_F32HC);
+            if (++j == cols) j = 0;
+          } else if (bhi) {
+            E.encode_ctree(bhi, 8, hi, CNT_LIMIT_BF16C_HI);
+          } else {
+            E.encode_tree(s->data(), 8, hi);
+          }
           E.encode_tree(&(*s)[256 + hi * 256], 8, lo, f32 ? (hi ? 5 : 2) : 4, f32 ? (hi ? 8 : 2) : 5);
         }
       }
@@ -744,10 +815,9 @@ void encode_values(BinEncoder& E, ValModels& vm, const Ent& e, uint8_t enc,
 
 // name and metadata through the v4 template
 struct HeadCoder {
-  Models m{true};
+  bool in_A = true;
+  Models m{};
   std::vector<CountNode> cm_role{8 * 256};
-  std::vector<CountNode> cn1{256 * 256};
-  std::vector<CountNode> cn0{256};
   std::map<std::string, std::string> succ;
   std::map<std::string, std::vector<uint8_t>> meta;
   std::string prev;
@@ -756,8 +826,13 @@ struct HeadCoder {
 
   void put_meta(BinEncoder& E, uint8_t b, size_t role) {
     CountNode* t1 = &m.cmeta[size_t(m.meta_prev) * 256];
+    if (!in_A) {
+      E.encode_ctree(t1, 8, b, CNT_LIMIT_META);
+      m.meta_prev = b;
+      return;
+    }
     CountNode* t2 = &cm_role[role * 256];
-    uint32_t w = role ? 15u : 10u;
+    uint32_t w = role ? 15u : 14u;
     uint32_t node = 1;
     for (int k = 7; k >= 0; k--) {
       int bit = (b >> k) & 1;
@@ -774,20 +849,7 @@ struct HeadCoder {
     uint32_t c2 = 0, c1 = 0;
     for (unsigned char ch : name) {
       CountNode* tree = m.cname_tree(((c2 & 127u) << 7) | (c1 & 127u));
-      CountNode* t1 = &cn1[c1 * 256];
-      uint32_t node = 1;
-      for (int bk = 7; bk >= 0; bk--) {
-        int bit = (ch >> bk) & 1;
-        uint32_t p2 = ProbCN(&tree[node]), p1 = ProbCN(&t1[node]), p0 = ProbCN(&cn0[node]);
-        uint32_t p = (uint32_t(tree[node].n0) + tree[node].n1 <= 3u)
-                         ? ((2u * p2 + 12u * p1 + 2u * p0) >> 4)
-                         : ((15u * p2 + p1) >> 4);
-        E.encode_p(p, bit);
-        UpdCN(&tree[node], bit, CNT_LIMIT_NAME);
-        UpdCN(&t1[node], bit, CNT_LIMIT_NAME);
-        UpdCN(&cn0[node], bit, CNT_LIMIT_NAME);
-        node = (node << 1) | uint32_t(bit);
-      }
+      E.encode_ctree(tree, 8, ch, CNT_LIMIT_NAME);
       c2 = c1;
       c1 = ch;
     }
@@ -859,6 +921,8 @@ std::vector<uint8_t> encode_plain(const std::vector<Ent>& es, int ver, bool k) {
   BinEncoder E;
   HeadCoder H;
   ValModels V;
+  H.in_A = false;
+  V.in_A = false;
   std::vector<uint8_t> enc = encodings(es, ver, k);
   for (size_t i = 0; i < es.size(); i++) {
     std::string cn = H.code(E, es[i], enc[i]);
@@ -1201,7 +1265,6 @@ std::vector<uint8_t> encode_np(std::vector<Ent> es, int ver, bool k, const std::
     VB.last_zrow.clear();
     VB.cint4w_cn.clear();
     VB.c2d_cn.clear();
-    VB.c3d_cn.clear();
     VB.last_int4_cn.clear();
     VB.last_bf16_cn.clear();
     VB.last_f32_cn.clear();
@@ -1216,6 +1279,8 @@ std::vector<uint8_t> encode_np(std::vector<Ent> es, int ver, bool k, const std::
       std::fill(VB.f32_hi_prev.begin(), VB.f32_hi_prev.end(), CountNode());
     }
   }
+  HB.in_A = false;
+  VB.in_A = false;
   BinEncoder EB;
   for (int i : ib) {
     std::string cn = HB.code(EB, es[i], enc[i]);
@@ -1440,31 +1505,35 @@ int main(int argc, char** argv) {
       if (!std::strcmp(argv[4], "nok")) k = false;
       else if (std::strcmp(argv[4], "k")) die("unknown option %s", argv[4]);
     }
-    std::vector<uint8_t> p = encode_plain(es, ver, k);
+    std::vector<Ent> es_chk = es;
+    if (!std::memcmp(head.data(), "FX2TFWP5", 8) || !std::memcmp(head.data(), "FX2TFWP6", 8)) {
+      int qm = 0;
+      zero_dead_key_dims(es_chk, false, &qm);
+    }
+    std::vector<uint8_t> p = encode_plain(es_chk, ver, k);
     spit(argv[3], p);
     std::vector<Ent> back = load_ents(argv[3]);
-    bool same = back.size() == es.size();
+    bool same = back.size() == es_chk.size();
     for (size_t i = 0; same && i < back.size(); i++)
-      same = back[i].name == es[i].name && back[i].data == es[i].data;
+      same = back[i].name == es_chk[i].name && back[i].data == es_chk[i].data;
     if (!same) {
       std::remove(argv[3]);
       die("STOP: plain read back differs, output removed");
     }
     std::printf("plain v%d%s %s: %zu B, read back BIT IDENTICAL (%zu tensors)\n", ver, k ? "k" : "",
-                argv[3], p.size(), es.size());
+                argv[3], p.size(), es_chk.size());
     return 0;
   }
-  if (mode == "qat-snap" && (argc >= 4 && argc <= 28)) {
+  if (mode == "qat-snap" && (argc >= 4 && argc <= 7)) {
     const char* in = argv[2];
     const char* out_path = argv[3];
-    int min_blk = (argc >= 5) ? std::atoi(argv[4]) : 0;
-    int up_min_blk = (argc >= 6) ? std::atoi(argv[5]) : 0;
-    int up_max_blk = (argc >= 7) ? std::atoi(argv[6]) : 16;
+    int min_blk = (argc >= 5) ? std::atoi(argv[4]) : 4;
+    int up_min_blk = (argc >= 6) ? std::atoi(argv[5]) : 6;
+    int up_max_blk = (argc >= 7) ? std::atoi(argv[6]) : 12;
     std::vector<uint8_t> raw_in = slurp(in);
     if (raw_in.size() < 24) die("%s: too small", in);
     uint32_t orig_K = 0;
-    if (!std::memcmp(raw_in.data(), "FX2TFW01", 8)) orig_K = 20277;
-    else std::memcpy(&orig_K, &raw_in[20], 4);
+    std::memcpy(&orig_K, &raw_in[20], 4);
     std::vector<Ent> es = load_ents(in);
     std::vector<Group> gs = np_groups(es, true, true);
     std::vector<uint8_t> keyflag(es.size(), 0);
@@ -1509,156 +1578,6 @@ int main(int argc, char** argv) {
       return f;
     };
     const double kPi = std::acos(-1.0);
-    const double lam_up = (argc >= 11) ? std::atof(argv[10]) : 2.18;
-    const double lam_dn = (argc >= 12) ? std::atof(argv[11]) : 1.01;
-    const double alpha_up = (argc >= 13) ? std::atof(argv[12]) : 1.58;
-    const double alpha_dn = (argc >= 14) ? std::atof(argv[13]) : 1.19;
-    const double lam_qk = (argc >= 15) ? std::atof(argv[14]) : 0.45;
-    const double alpha_qk = (argc >= 16) ? std::atof(argv[15]) : 1.10;
-    const double lam_v = (argc >= 17) ? std::atof(argv[16]) : 0.60;
-    const double alpha_v = (argc >= 18) ? std::atof(argv[17]) : 1.12;
-    const double lam_o = (argc >= 19) ? std::atof(argv[18]) : 0.20;
-    const double alpha_o = (argc >= 20) ? std::atof(argv[19]) : 1.00;
-    const double lam_g = (argc >= 21) ? std::atof(argv[20]) : 0.95;
-    const double alpha_g = (argc >= 22) ? std::atof(argv[21]) : 1.19;
-    const double lam_emb = (argc >= 23) ? std::atof(argv[22]) : 0.35;
-    const double alpha_emb = (argc >= 24) ? std::atof(argv[23]) : 1.06;
-    const double w_sq_up_k = 3.0, w_sq_g_k = 8.0, w_sq_qk_k = 8.0, w_sq_v_k = 8.0, ridge_o_k = 0.25;
-    const int min_lv_35 = 0;
-    auto f32_to_bf16_4bit = [](float f) -> uint16_t {
-      uint32_t u;
-      std::memcpy(&u, &f, 4);
-      uint16_t b = uint16_t((u + 0x8000u) >> 16);
-      return uint16_t((uint32_t(b) + 8u) & 0xFFF0u);
-    };
-    auto r_bits = [](int v) -> double {
-      int a = std::abs(v);
-      return (a == 0) ? 0.0 : ((a == 2) ? 2.1 : ((a == 4) ? 3.4 : 4.0));
-    };
-    // Pre-snap mantissa quantization (4 bits masked) for Stream A ENC_BF16C row scales
-    // and non-key ENC_F32HC tensors, plus L2/norm/dot/sum-preserving grid snapping for
-    // embedding, value_embeddings, and prior_embedding weight tensors.
-    for (size_t i = 0; i <= last; i++) {
-      Ent& e = es[i];
-      if (e.dt == DT_BF16 && ends_with(e.name, ".weight.scale")) {
-        uint16_t* u = reinterpret_cast<uint16_t*>(e.data.data());
-        for (size_t k = 0; k < e.numel(); k++) u[k] = uint16_t((uint32_t(u[k]) + 8u) & 0xFFF0u);
-      } else if (e.dt == DT_F32 && e.name.find("value_embedding_coefficients") == std::string::npos) {
-        if (e.name.find("query_convolution.weight") != std::string::npos) {
-          uint32_t* u = reinterpret_cast<uint32_t*>(e.data.data());
-          const size_t kb = 16;
-          for (int h = 0; h < 3; h++) {
-            std::vector<uint32_t> qc_digs(64, 0);
-            for (size_t r1 = 0; r1 < 64; r1++) {
-              uint32_t c = 0;
-              for (size_t r2 = r1 + 1; r2 < 64; r2++)
-                c += std::memcmp(&e.data[(64 * h + r2) * kb], &e.data[(64 * h + r1) * kb], kb) < 0;
-              qc_digs[r1] = c;
-            }
-            for (size_t r = 64 * h; r < 64 * (h + 1); r++) {
-              for (size_t col = 0; col < 4; col++) {
-                uint32_t hi16 = u[r * 4 + col] >> 16;
-                if (hi16 > 0 && hi16 < 256) u[r * 4 + col] = (hi16 << 4) << 16;
-                else if (hi16 >= 256) u[r * 4 + col] = ((hi16 + 8u) & 0xFFF0u) << 16;
-              }
-            }
-            std::vector<int> idx(64);
-            for (int j = 0; j < 64; j++) idx[j] = j;
-            std::sort(idx.begin(), idx.end(), [&](int x, int y) {
-              return std::memcmp(&e.data[(64 * h + x) * kb], &e.data[(64 * h + y) * kb], kb) < 0;
-            });
-            std::vector<int> perm(64);
-            for (int j = 0; j < 64; j++) {
-              uint32_t d = qc_digs[j];
-              perm[j] = idx[d];
-              idx.erase(idx.begin() + d);
-            }
-            for (const auto& G : gs) {
-              if (G.key == int(i) && G.r0 == 64 * h) {
-                apply_perm(es, G, perm);
-                break;
-              }
-            }
-          }
-        } else {
-          uint32_t* u = reinterpret_cast<uint32_t*>(e.data.data());
-          for (size_t k = 0; k < e.numel(); k++) {
-            uint32_t hi16 = u[k] >> 16;
-            if (hi16) u[k] = ((hi16 + 8u) & 0xFFF0u) << 16;
-          }
-        }
-      } else if (e.dt == DT_I8 && (e.name.compare(0, 10, "embedding.") == 0 ||
-                                   e.name.compare(0, 17, "value_embeddings.") == 0 ||
-                                   e.name.compare(0, 16, "prior_embedding.") == 0)) {
-        size_t R = e.rows(), C = e.cols();
-        for (size_t r = 0; r < R; r++) {
-          int8_t* row = reinterpret_cast<int8_t*>(&e.data[r * C]);
-          std::vector<int> orig_u(C);
-          double sq_orig = 0.0;
-          for (size_t c = 0; c < C; c++) { orig_u[c] = row[c]; sq_orig += double(row[c]) * row[c]; }
-          if (sq_orig <= 0.0) continue;
-          double w_sq = 8.0 / sq_orig, w_dot = 8.0 / sq_orig, w_sum = 2.0 / double(C);
-          double dsq = 0.0, ddot = 0.0, dsum = 0.0;
-          auto eval_cost = [&](size_t c, int v_cur, int v_new) {
-            double dv = v_new - v_cur;
-            double e_cur = v_cur - orig_u[c], e_new = v_new - orig_u[c];
-            double d_sq_new = dsq + (double(v_new) * v_new - double(v_cur) * v_cur);
-            double d_dot_new = ddot + dv * orig_u[c];
-            double d_sum_new = dsum + dv;
-            return (e_new * e_new - e_cur * e_cur)
-                 + w_sq * (d_sq_new * d_sq_new - dsq * dsq)
-                 + w_dot * (d_dot_new * d_dot_new - ddot * ddot)
-                 + w_sum * (d_sum_new * d_sum_new - dsum * dsum);
-          };
-          auto snap_u = [&](size_t c, int vn_lo, int vn_hi) {
-            int v = row[c];
-            int vn = (eval_cost(c, v, vn_hi) <= eval_cost(c, v, vn_lo)) ? vn_hi : vn_lo;
-            double dv = vn - v;
-            dsq += double(vn) * vn - double(v) * v;
-            ddot += dv * orig_u[c];
-            dsum += dv;
-            row[c] = int8_t(vn);
-          };
-          std::vector<size_t> c1, c35;
-          for (size_t c = 0; c < C; c++) {
-            int a = std::abs(int(row[c]));
-            if (a == 1) c1.push_back(c);
-            else if (a == 3 || a == 5 || a == 6) c35.push_back(c);
-          }
-          for (size_t c : c1) snap_u(c, 0, 2 * ((row[c] > 0) ? 1 : -1));
-          for (size_t c : c35) {
-            int s_u = (row[c] > 0) ? 1 : -1, a = std::abs(int(row[c]));
-            int lo = (a == 3) ? 2 : 4, hi = (a == 3) ? 4 : 7;
-            snap_u(c, s_u * lo, s_u * hi);
-          }
-          for (int pass = 0; pass < 4; pass++) {
-            for (size_t c : c1) {
-              int s_u = (orig_u[c] > 0) ? 1 : -1, v_cur = row[c], v_alt = (v_cur == 0) ? (2 * s_u) : 0;
-              if (eval_cost(c, v_cur, v_alt) < -1e-12) {
-                double d_alt = v_alt - v_cur;
-                dsq += double(v_alt) * v_alt - double(v_cur) * v_cur;
-                ddot += d_alt * orig_u[c];
-                dsum += d_alt;
-                row[c] = int8_t(v_alt);
-              }
-            }
-            for (size_t c : c35) {
-              int s_u = (orig_u[c] > 0) ? 1 : -1, a = std::abs(orig_u[c]), v_cur = row[c];
-              int lo = (a == 3) ? 2 : 4, hi = (a == 3) ? 4 : 7;
-              int v_alt = (v_cur == s_u * lo) ? (s_u * hi) : (s_u * lo);
-              if (eval_cost(c, v_cur, v_alt) < -1e-12) {
-                double d_alt = v_alt - v_cur;
-                dsq += double(v_alt) * v_alt - double(v_cur) * v_cur;
-                ddot += d_alt * orig_u[c];
-                dsum += d_alt;
-                row[c] = int8_t(v_alt);
-              }
-            }
-          }
-        }
-      }
-    }
-    #pragma omp parallel for schedule(dynamic)
     for (int blk = min_blk; blk < 16; blk++) {
       std::string up_q_name = "blocks." + std::to_string(blk) + ".mlp.up.weight.q";
       std::string up_s_name = "blocks." + std::to_string(blk) + ".mlp.up.weight.scale";
@@ -1678,7 +1597,7 @@ int main(int argc, char** argv) {
         const int8_t* urow = reinterpret_cast<const int8_t*>(&es[i_up_q].data[j * D]);
         double sq = 0.0;
         for (size_t d = 0; d < D; d++) sq += double(urow[d]) * urow[d];
-        double sc = bf16_val(up_sc[j]); a_orig[j] = sq * sc * sc;
+        a_orig[j] = sq * bf16_val(up_sc[j]);
         double inv = (sq > 0.0) ? (1.0 / std::sqrt(sq)) : 0.0;
         for (size_t d = 0; d < D; d++) u_orig[j * D + d] = urow[d] * inv;
       }
@@ -1704,16 +1623,9 @@ int main(int argc, char** argv) {
         double inv_trG = (trG > 0.0) ? (double(D) / trG) : 1.0;
         for (size_t d1 = 0; d1 < D; d1++) {
           for (size_t d2 = d1; d2 < D; d2++) {
-            double v = G_up[d1 * D + d2] * inv_trG + ((d1 == d2) ? 1.5 : 0.0);
+            double v = G_up[d1 * D + d2] * inv_trG + ((d1 == d2) ? 0.5 : 0.0);
             G_up[d1 * D + d2] = G_up[d2 * D + d1] = v;
           }
-        }
-        std::vector<uint32_t> mlp_digs(N_neur, 0);
-        for (size_t k = 0; k < N_neur; k++) {
-          uint32_t c = 0;
-          for (size_t j = k + 1; j < N_neur; j++)
-            c += std::memcmp(&es[i_up_q].data[j * D], &es[i_up_q].data[k * D], D) < 0;
-          mlp_digs[k] = c;
         }
         std::vector<int> up_idx(N_neur), up_pos(N_neur);
         for (size_t j = 0; j < N_neur; j++) up_idx[j] = int(j);
@@ -1722,51 +1634,31 @@ int main(int argc, char** argv) {
         });
         for (size_t m = 0; m < N_neur; m++) up_pos[up_idx[m]] = int(m);
         auto order_ok = [&](size_t j) {
+          int m = up_pos[j];
           const uint8_t* cur = &es[i_up_q].data[j * D];
-          for (size_t o = 0; o < N_neur; o++)
-            if (o != j && std::memcmp(&es[i_up_q].data[o * D], cur, D) == 0) return false;
+          if (m > 0) {
+            const uint8_t* prv = &es[i_up_q].data[size_t(up_idx[m - 1]) * D];
+            if (std::memcmp(prv, cur, D) >= 0) return false;
+          }
+          if (m + 1 < int(N_neur)) {
+            const uint8_t* nxt = &es[i_up_q].data[size_t(up_idx[m + 1]) * D];
+            if (std::memcmp(cur, nxt, D) >= 0) return false;
+          }
           return true;
         };
-        uint16_t* up_sc_mut = reinterpret_cast<uint16_t*>(es[i_up_s].data.data());
         for (size_t j = 0; j < N_neur; j++) {
           int8_t* urow = reinterpret_cast<int8_t*>(&es[i_up_q].data[j * D]);
-          float sc_orig = bf16_val(up_sc_mut[j]);
-          uint16_t b_new = (alpha_up > 1.0) ? f32_to_bf16_4bit(float(sc_orig * alpha_up)) : up_sc_mut[j];
-          float sc_new = bf16_val(b_new);
-          double inv_alpha = (sc_new > 0.0f && sc_orig > 0.0f) ? (double(sc_orig) / double(sc_new)) : 1.0;
-          up_sc_mut[j] = b_new;
-          std::vector<double> orig_u(D);
-          std::vector<int> raw_u(D);
+          std::vector<int> orig_u(D);
           double sq_orig = 0.0;
-          for (size_t d = 0; d < D; d++) {
-            raw_u[d] = urow[d];
-            orig_u[d] = double(urow[d]) * inv_alpha;
-            sq_orig += orig_u[d] * orig_u[d];
-          }
+          for (size_t d = 0; d < D; d++) { orig_u[d] = urow[d]; sq_orig += double(urow[d]) * urow[d]; }
           if (sq_orig <= 0.0) continue;
-          double w_sq = 3.0 / sq_orig, w_dot = 3.0 / sq_orig, w_sum = 1.0 / double(D);
+          double w_sq = 2.0 / sq_orig;
           std::vector<double> g(D, 0.0);
-          double dsq = 0.0, ddot = 0.0, dsum = 0.0;
-          for (size_t c = 0; c < D; c++) {
-            double err0 = double(urow[c]) - orig_u[c];
-            dsq += double(urow[c]) * urow[c] - orig_u[c] * orig_u[c];
-            ddot += err0 * orig_u[c];
-            dsum += err0;
-            if (err0 != 0.0) {
-              const double* mc = &G_up[c * D];
-              for (size_t d = 0; d < D; d++) g[d] += err0 * mc[d];
-            }
-          }
+          double dsq = 0.0;
           auto eval_cost = [&](size_t c, int v_cur, int v_new) {
             double dv = v_new - v_cur;
             double d_sq_new = dsq + (double(v_new) * v_new - double(v_cur) * v_cur);
-            double d_dot_new = ddot + dv * orig_u[c];
-            double d_sum_new = dsum + dv;
-            return 2.0 * dv * g[c] + dv * dv * G_up[c * D + c]
-                 + w_sq * (d_sq_new * d_sq_new - dsq * dsq)
-                 + w_dot * (d_dot_new * d_dot_new - ddot * ddot)
-                 + w_sum * (d_sum_new * d_sum_new - dsum * dsum)
-                 + lam_up * (r_bits(v_new) - r_bits(v_cur));
+            return 2.0 * dv * g[c] + dv * dv * G_up[c * D + c] + w_sq * (d_sq_new * d_sq_new - dsq * dsq);
           };
           auto snap_u = [&](size_t c, int vn_lo, int vn_hi) {
             int v = urow[c];
@@ -1783,18 +1675,15 @@ int main(int argc, char** argv) {
             }
             double dv = vn - v;
             dsq += double(vn) * vn - double(v) * v;
-            ddot += dv * orig_u[c];
-            dsum += dv;
             urow[c] = int8_t(vn);
             const double* mc = &G_up[c * D];
             for (size_t d = 0; d < D; d++) g[d] += dv * mc[d];
           };
-          std::vector<size_t> c1, c35, c247;
+          std::vector<size_t> c1, c35;
           for (size_t c = 0; c < D; c++) {
-            int a = std::abs(raw_u[c]);
+            int a = std::abs(int(urow[c]));
             if (a == 1) c1.push_back(c);
             else if (a == 3 || a == 5 || a == 6) c35.push_back(c);
-            else if (a == 2 || a == 4 || a == 7) c247.push_back(c);
           }
           size_t p_j = prot[i_up_q][j];
           auto cmp_u = [&](size_t a, size_t b) {
@@ -1804,70 +1693,44 @@ int main(int argc, char** argv) {
           };
           std::sort(c1.begin(), c1.end(), cmp_u);
           std::sort(c35.begin(), c35.end(), cmp_u);
-          std::sort(c247.begin(), c247.end(), cmp_u);
-          for (size_t c : c1) snap_u(c, 0, 2 * ((raw_u[c] > 0) ? 1 : -1));
+          for (size_t c : c1) snap_u(c, 0, 2 * ((urow[c] > 0) ? 1 : -1));
           for (size_t c : c35) {
-            int s_u = (raw_u[c] > 0) ? 1 : -1, a = std::abs(raw_u[c]);
+            int s_u = (urow[c] > 0) ? 1 : -1, a = std::abs(int(urow[c]));
             int lo = (a == 3) ? 2 : 4, hi = (a == 3) ? 4 : 7;
             snap_u(c, s_u * lo, s_u * hi);
           }
-          auto try_multi_u = [&](size_t c) {
-            int a = std::abs(raw_u[c]);
-            if (a == 0) return;
-            int s_u = (raw_u[c] > 0) ? 1 : -1, v_cur = urow[c];
-            int hi = (a <= 2) ? 2 : ((a <= 4) ? 4 : 7);
-            const int levels[4] = {0, 2 * s_u, 4 * s_u, 7 * s_u};
-            int best_v = v_cur;
-            double best_cost = -1e-12;
-            for (int lv : levels) {
-              if (std::abs(lv) > hi || lv == v_cur) continue;
-              double c_lv = eval_cost(c, v_cur, lv);
-              if (c_lv < best_cost) {
-                urow[c] = int8_t(lv);
-                if (order_ok(j)) { best_cost = c_lv; best_v = lv; }
-                urow[c] = int8_t(v_cur);
+          for (int pass = 0; pass < 4; pass++) {
+            for (size_t c : c1) {
+              int s_u = (orig_u[c] > 0) ? 1 : -1, v_cur = urow[c], v_alt = (v_cur == 0) ? (2 * s_u) : 0;
+              if (eval_cost(c, v_cur, v_alt) < -1e-12) {
+                urow[c] = int8_t(v_alt);
+                if (order_ok(j)) {
+                  double d_alt = v_alt - v_cur;
+                  dsq += double(v_alt) * v_alt - double(v_cur) * v_cur;
+                  const double* mc = &G_up[c * D];
+                  for (size_t d = 0; d < D; d++) g[d] += d_alt * mc[d];
+                } else {
+                  urow[c] = int8_t(v_cur);
+                }
               }
             }
-            if (best_v != v_cur) {
-              double d_alt = best_v - v_cur;
-              dsq += double(best_v) * best_v - double(v_cur) * v_cur;
-              ddot += d_alt * orig_u[c];
-              dsum += d_alt;
-              urow[c] = int8_t(best_v);
-              const double* mc = &G_up[c * D];
-              for (size_t d = 0; d < D; d++) g[d] += d_alt * mc[d];
-            }
-          };
-          for (int pass = 0; pass < 4; pass++) {
-            for (size_t c : c1) try_multi_u(c);
-            for (size_t c : c35) try_multi_u(c);
-            for (size_t c : c247) try_multi_u(c);
-          }
-        }
-        if (blk < 16) {
-          std::vector<int> idx(N_neur);
-          for (size_t j = 0; j < N_neur; j++) idx[j] = int(j);
-          std::sort(idx.begin(), idx.end(), [&](int x, int y) {
-            return std::memcmp(&es[i_up_q].data[size_t(x) * D], &es[i_up_q].data[size_t(y) * D], D) < 0;
-          });
-          std::vector<int> perm(N_neur);
-          for (size_t j = 0; j < N_neur; j++) {
-            uint32_t d = mlp_digs[j];
-            perm[j] = idx[d];
-            idx.erase(idx.begin() + d);
-          }
-          for (const auto& G : gs) {
-            if (G.key == i_up_q) {
-              apply_perm(es, G, perm);
-              break;
+            for (size_t c : c35) {
+              int s_u = (orig_u[c] > 0) ? 1 : -1, a = std::abs(orig_u[c]), v_cur = urow[c];
+              int lo = (a == 3) ? 2 : 4, hi = (a == 3) ? 4 : 7;
+              int v_alt = (v_cur == s_u * lo) ? (s_u * hi) : (s_u * lo);
+              if (eval_cost(c, v_cur, v_alt) < -1e-12) {
+                urow[c] = int8_t(v_alt);
+                if (order_ok(j)) {
+                  double d_alt = v_alt - v_cur;
+                  dsq += double(v_alt) * v_alt - double(v_cur) * v_cur;
+                  const double* mc = &G_up[c * D];
+                  for (size_t d = 0; d < D; d++) g[d] += d_alt * mc[d];
+                } else {
+                  urow[c] = int8_t(v_cur);
+                }
+              }
             }
           }
-          std::vector<double> old_a = a_orig, old_u = u_orig;
-          for (size_t j = 0; j < N_neur; j++) {
-            a_orig[j] = old_a[perm[j]];
-            std::memcpy(&u_orig[j * D], &old_u[size_t(perm[j]) * D], D * sizeof(double));
-          }
-          up_sc = reinterpret_cast<const uint16_t*>(es[i_up_s].data.data());
         }
       }
 
@@ -1877,7 +1740,7 @@ int main(int argc, char** argv) {
         const int8_t* urow = reinterpret_cast<const int8_t*>(&es[i_up_q].data[j * D]);
         double sq = 0.0;
         for (size_t d = 0; d < D; d++) sq += double(urow[d]) * urow[d];
-        double sc = bf16_val(up_sc[j]); a_neur[j] = sq * sc * sc;
+        a_neur[j] = sq * bf16_val(up_sc[j]);
         double inv = (sq > 0.0) ? (1.0 / std::sqrt(sq)) : 0.0;
         for (size_t d = 0; d < D; d++) u_norm[j * D + d] = urow[d] * inv;
       }
@@ -1892,7 +1755,7 @@ int main(int argc, char** argv) {
           for (size_t d = 0; d < D; d++) rho += ui[d] * uj[d];
           rho = std::max(-1.0, std::min(1.0, rho));
           double th = std::acos(rho);
-          double f_rho = ((1.0 + 2.0 * rho * rho) * (kPi - th) + 3.0 * rho * std::sin(th)) / (8.0 * kPi);
+          double f_rho = ((1.0 + 2.0 * rho * rho) * (kPi - th) + 3.0 * rho * std::sin(th)) / (4.0 * kPi);
           double c_ij = a_neur[i] * a_neur[j] * f_rho;
           cov[i * N_neur + j] = cov[j * N_neur + i] = c_ij;
         }
@@ -1903,7 +1766,7 @@ int main(int argc, char** argv) {
             for (size_t d = 0; d < D; d++) rho += ui[d] * uj_orig[d];
             rho = std::max(-1.0, std::min(1.0, rho));
             double th = std::acos(rho);
-            double f_rho = ((1.0 + 2.0 * rho * rho) * (kPi - th) + 3.0 * rho * std::sin(th)) / (8.0 * kPi);
+            double f_rho = ((1.0 + 2.0 * rho * rho) * (kPi - th) + 3.0 * rho * std::sin(th)) / (4.0 * kPi);
             cov_cross[i * N_neur + j] = a_neur[i] * a_orig[j] * f_rho;
           }
         }
@@ -1912,20 +1775,8 @@ int main(int argc, char** argv) {
       for (size_t j = 0; j < N_neur; j++) neur_rank[j] = j;
       std::sort(neur_rank.begin(), neur_rank.end(), [&](size_t a, size_t b) { return a_neur[a] < a_neur[b]; });
       for (size_t r = 0; r < N_neur; r++) inv_rank[neur_rank[r]] = r;
-      std::string dn_s_name = "blocks." + std::to_string(blk) + ".mlp.down.weight.scale";
-      int i_dn_s = -1;
-      for (size_t i = 0; i <= last; i++) if (es[i].name == dn_s_name) i_dn_s = int(i);
-      uint16_t* dn_sc_mut = (i_dn_s >= 0) ? reinterpret_cast<uint16_t*>(es[i_dn_s].data.data()) : nullptr;
       for (size_t r = 0; r < D; r++) {
         int8_t* drow = reinterpret_cast<int8_t*>(&es[i_dn_q].data[r * N_neur]);
-        double inv_alpha_dn = 1.0;
-        if (dn_sc_mut && alpha_dn > 1.0) {
-          float sc_orig = bf16_val(dn_sc_mut[r]);
-          uint16_t b_new = f32_to_bf16_4bit(float(sc_orig * alpha_dn));
-          float sc_new = bf16_val(b_new);
-          if (sc_new > 0.0f && sc_orig > 0.0f) inv_alpha_dn = double(sc_orig) / double(sc_new);
-          dn_sc_mut[r] = b_new;
-        }
         std::vector<int> orig_w(N_neur);
         for (size_t j = 0; j < N_neur; j++) orig_w[j] = drow[j];
         size_t c0 = prot[i_dn_q][r];
@@ -1935,34 +1786,27 @@ int main(int argc, char** argv) {
             const double* ci = &cov[i * N_neur];
             const double* cci = &cov_cross[i * N_neur];
             double s_g = 0.0;
-            for (size_t j = 0; j < N_neur; j++) s_g += (ci[j] - inv_alpha_dn * cci[j]) * orig_w[j];
+            for (size_t j = 0; j < N_neur; j++) s_g += (ci[j] - cci[j]) * orig_w[j];
             g[i] = s_g;
           }
         }
-        double mean_cov = 0.0;
-        for (size_t j = 0; j < N_neur; j++) mean_cov += cov[j * N_neur + j];
-        mean_cov /= double(N_neur);
         auto snap_col = [&](size_t c, int vn_lo, int vn_hi) {
           int v = drow[c];
           double d_lo = vn_lo - v, d_hi = vn_hi - v, c_cc = cov[c * N_neur + c];
-          double cost_hi = 2.0 * d_hi * g[c] + d_hi * d_hi * c_cc + lam_dn * mean_cov * r_bits(vn_hi);
-          double cost_lo = 2.0 * d_lo * g[c] + d_lo * d_lo * c_cc + lam_dn * mean_cov * r_bits(vn_lo);
-          int vn = (cost_hi <= cost_lo) ? vn_hi : vn_lo;
+          int vn = (2.0 * d_hi * g[c] + d_hi * d_hi * c_cc <= 2.0 * d_lo * g[c] + d_lo * d_lo * c_cc) ? vn_hi : vn_lo;
           double dv = vn - v;
           drow[c] = int8_t(vn);
           const double* cov_c = &cov[c * N_neur];
           for (size_t j = 0; j < N_neur; j++) g[j] += dv * cov_c[j];
         };
-        std::vector<size_t> cands1, cands356, cands247;
+        std::vector<size_t> cands1, cands356;
         for (size_t c = c0; c < N_neur; c++) {
           int a = std::abs(int(drow[c]));
           if (a == 1) cands1.push_back(c);
           else if (a == 3 || a == 5 || a == 6) cands356.push_back(c);
-          else if (a == 2 || a == 4 || a == 7) cands247.push_back(c);
         }
         std::sort(cands1.begin(), cands1.end(), [&](size_t a, size_t b) { return inv_rank[a] < inv_rank[b]; });
         std::sort(cands356.begin(), cands356.end(), [&](size_t a, size_t b) { return inv_rank[a] < inv_rank[b]; });
-        std::sort(cands247.begin(), cands247.end(), [&](size_t a, size_t b) { return inv_rank[a] < inv_rank[b]; });
         for (size_t c : cands1) snap_col(c, 0, 2 * ((drow[c] > 0) ? 1 : -1));
         for (size_t c : cands356) {
           int s = (drow[c] > 0) ? 1 : -1, a = std::abs(int(drow[c]));
@@ -1970,1051 +1814,31 @@ int main(int argc, char** argv) {
           int hi = (a == 3) ? 4 : 7;
           snap_col(c, s * lo, s * hi);
         }
-        auto try_multi_dn = [&](size_t c) {
-          int a = std::abs(orig_w[c]);
-          if (a == 0) return;
-          int s = (orig_w[c] > 0) ? 1 : -1, v_cur = drow[c];
-          int hi = (a <= 2) ? 2 : ((a <= 4) ? 4 : 7);
-          const int levels[4] = {0, 2 * s, 4 * s, 7 * s};
-          int best_v = v_cur;
-          double best_cost = -1e-12;
-          for (int lv : levels) {
-            if (std::abs(lv) > hi || lv == v_cur) continue;
-            double d_alt = lv - v_cur;
-            double c_lv = 2.0 * d_alt * g[c] + d_alt * d_alt * cov[c * N_neur + c] + lam_dn * mean_cov * (r_bits(lv) - r_bits(v_cur));
-            if (c_lv < best_cost) { best_cost = c_lv; best_v = lv; }
-          }
-          if (best_v != v_cur) {
-            double d_alt = best_v - v_cur;
-            drow[c] = int8_t(best_v);
-            const double* cov_c = &cov[c * N_neur];
-            for (size_t j = 0; j < N_neur; j++) g[j] += d_alt * cov_c[j];
-          }
-        };
-        for (int pass = 0; pass < 4; pass++) {
-          for (size_t c : cands1) try_multi_dn(c);
-          for (size_t c : cands356) try_multi_dn(c);
-          for (size_t c : cands247) try_multi_dn(c);
-        }
-      }
-    }
-
-    // Optional RDO on embedding/unembedding/value_embeddings/prior_embedding
-    if (lam_emb > 0.0 || alpha_emb > 1.0) {
-      for (size_t i = 0; i <= last; i++) {
-        if (es[i].dt != DT_I8) continue;
-        if (es[i].name.find("blocks.") == 0) continue;
-        bool is_unemb = (es[i].name == "unembedding.weight.q");
-        double cur_lam_emb = is_unemb ? (1.0 * lam_emb) : lam_emb;
-        double cur_alpha_emb = is_unemb ? (1.0 + 1.0 * (alpha_emb - 1.0)) : alpha_emb;
-        int i_sc = -1;
-        std::string sc_name = es[i].name.substr(0, es[i].name.size() - 2) + ".scale";
-        for (size_t k = 0; k <= last; k++) {
-          if (es[k].name == sc_name) { i_sc = int(k); break; }
-        }
-        if (i_sc < 0) continue;
-        const size_t R = es[i].rows(), C = es[i].cols();
-        if (C < 16) continue;
-        uint16_t* sc_mut = reinterpret_cast<uint16_t*>(es[i_sc].data.data());
-        for (size_t r = 0; r < R; r++) {
-          int8_t* row = reinterpret_cast<int8_t*>(&es[i].data[r * C]);
-          int r_nnz = 0;
-          for (size_t c = 0; c < C; c++) if (row[c]) r_nnz++;
-          if (r_nnz == 0) continue;
-          double inv_alpha = 1.0;
-          if (cur_alpha_emb > 1.0 && es[i_sc].numel() == R) {
-            float sc_orig = bf16_val(sc_mut[r]);
-            uint16_t b_new = f32_to_bf16_4bit(float(sc_orig * cur_alpha_emb));
-            float sc_new = bf16_val(b_new);
-            if (sc_new > 0.0f && sc_orig > 0.0f) inv_alpha = double(sc_orig) / double(sc_new);
-            sc_mut[r] = b_new;
-          }
-          std::vector<int> raw_u(C);
-          std::vector<double> orig_u(C);
-          double sq_orig = 0.0;
-          for (size_t c = 0; c < C; c++) {
-            raw_u[c] = row[c];
-            orig_u[c] = double(row[c]) * inv_alpha;
-            sq_orig += orig_u[c] * orig_u[c];
-          }
-          if (sq_orig <= 0.0) continue;
-          double w_sq = 6.0 / sq_orig, w_dot = 6.0 / sq_orig, w_sum = 1.5 / double(C);
-          double dsq = 0.0, ddot = 0.0, dsum = 0.0;
-          for (size_t c = 0; c < C; c++) {
-            double err0 = double(row[c]) - orig_u[c];
-            dsq += double(row[c]) * row[c] - orig_u[c] * orig_u[c];
-            ddot += err0 * orig_u[c];
-            dsum += err0;
-          }
-          auto eval_cost = [&](size_t c, int v_cur, int v_new) {
-            double dv = v_new - v_cur;
-            double e_cur = v_cur - orig_u[c], e_new = v_new - orig_u[c];
-            double d_sq_new = dsq + (double(v_new) * v_new - double(v_cur) * v_cur);
-            double d_dot_new = ddot + dv * orig_u[c];
-            double d_sum_new = dsum + dv;
-            return (e_new * e_new - e_cur * e_cur)
-                 + w_sq * (d_sq_new * d_sq_new - dsq * dsq)
-                 + w_dot * (d_dot_new * d_dot_new - ddot * ddot)
-                 + w_sum * (d_sum_new * d_sum_new - dsum * dsum)
-                 + cur_lam_emb * (r_bits(v_new) - r_bits(v_cur));
-          };
-          std::vector<size_t> c1, c35, c247;
-          for (size_t c = 0; c < C; c++) {
-            int a = std::abs(raw_u[c]);
-            if (a == 1) c1.push_back(c);
-            else if (a == 3 || a == 5 || a == 6) c35.push_back(c);
-            else if (a == 2 || a == 4 || a == 7) c247.push_back(c);
-          }
-          for (size_t c : c1) {
-            int v = row[c], s_u = (raw_u[c] > 0) ? 1 : -1;
-            int vn = (eval_cost(c, v, 2 * s_u) <= eval_cost(c, v, 0)) ? (2 * s_u) : 0;
-            if (vn == 0 && v != 0 && r_nnz <= 1) vn = 2 * s_u;
-            if (vn == 0 && v != 0) r_nnz--;
-            double dv = vn - v;
-            dsq += double(vn) * vn - double(v) * v;
-            ddot += dv * orig_u[c];
-            dsum += dv;
-            row[c] = int8_t(vn);
-          }
-          for (size_t c : c35) {
-            int v = row[c], s_u = (raw_u[c] > 0) ? 1 : -1, a = std::abs(raw_u[c]);
-            int lo = (a == 3) ? 2 : 4, hi = (a == 3) ? 4 : 7;
-            int vn = (eval_cost(c, v, s_u * hi) <= eval_cost(c, v, s_u * lo)) ? (s_u * hi) : (s_u * lo);
-            double dv = vn - v;
-            dsq += double(vn) * vn - double(v) * v;
-            ddot += dv * orig_u[c];
-            dsum += dv;
-            row[c] = int8_t(vn);
-          }
-          auto try_multi_emb = [&](size_t c) {
-            int a = std::abs(raw_u[c]);
-            if (a == 0) return;
-            int s_u = (raw_u[c] > 0) ? 1 : -1, v_cur = row[c];
-            int hi = (a <= 2) ? 2 : ((a <= 4) ? 4 : 7);
-            int lo_min = (min_lv_35 && a >= 5) ? 2 : ((min_lv_35 == 2 && a >= 3) ? 2 : 0);
-            const int levels[4] = {0, 2 * s_u, 4 * s_u, 7 * s_u};
-            int best_v = v_cur;
-            double best_cost = -1e-12;
-            for (int lv : levels) {
-              if (std::abs(lv) > hi || std::abs(lv) < lo_min || lv == v_cur) continue;
-              if (lv == 0 && v_cur != 0 && r_nnz <= 1) continue;
-              double c_lv = eval_cost(c, v_cur, lv);
-              if (c_lv < best_cost) { best_cost = c_lv; best_v = lv; }
-            }
-            if (best_v != v_cur) {
-              if (best_v == 0 && v_cur != 0) r_nnz--;
-              else if (best_v != 0 && v_cur == 0) r_nnz++;
-              double d_alt = best_v - v_cur;
-              dsq += double(best_v) * best_v - double(v_cur) * v_cur;
-              ddot += d_alt * orig_u[c];
-              dsum += d_alt;
-              row[c] = int8_t(best_v);
-            }
-          };
-          for (int pass = 0; pass < 3; pass++) {
-            for (size_t c : c1) try_multi_emb(c);
-            for (size_t c : c35) try_multi_emb(c);
-            for (size_t c : c247) try_multi_emb(c);
-          }
-        }
-      }
-    }
-
-    // Coupled linear-bottleneck QAT snapping for KDA gate projections
-    #pragma omp parallel for schedule(dynamic)
-    for (int blk = min_blk; blk < 16; blk++) {
-      if (blk % 4 == 3) continue; // window attention layer has no gates
-      for (const char* gname : {"forget_gate_projection", "output_gate_projection"}) {
-        std::string pref = "blocks." + std::to_string(blk) + ".attention." + gname;
-        int i_up_q = -1, i_up_s = -1, i_dn_q = -1, i_dn_s = -1;
-        for (size_t i = 0; i <= last; i++) {
-          if (es[i].name == pref + ".up.weight.q") i_up_q = int(i);
-          if (es[i].name == pref + ".up.weight.scale") i_up_s = int(i);
-          if (es[i].name == pref + ".down.weight.q") i_dn_q = int(i);
-          if (es[i].name == pref + ".down.weight.scale") i_dn_s = int(i);
-        }
-        if (i_up_q < 0 || i_up_s < 0 || i_dn_q < 0 || i_dn_s < 0) continue;
-        const size_t N_bot = es[i_up_q].rows(), D = es[i_up_q].cols();
-        uint16_t* up_sc_mut = reinterpret_cast<uint16_t*>(es[i_up_s].data.data());
-        uint16_t* dn_sc_mut = reinterpret_cast<uint16_t*>(es[i_dn_s].data.data());
-        std::vector<uint32_t> bot_digs(N_bot, 0);
-        for (size_t k = 0; k < N_bot; k++) {
-          uint32_t c = 0;
-          for (size_t j = k + 1; j < N_bot; j++)
-            c += std::memcmp(&es[i_up_q].data[j * D], &es[i_up_q].data[k * D], D) < 0;
-          bot_digs[k] = c;
-        }
-        std::vector<double> u_orig(N_bot * D, 0.0);
-        for (size_t j = 0; j < N_bot; j++) {
-          double sc = bf16_val(up_sc_mut[j]);
-          const int8_t* urow = reinterpret_cast<const int8_t*>(&es[i_up_q].data[j * D]);
-          for (size_t d = 0; d < D; d++) u_orig[j * D + d] = sc * urow[d];
-        }
-        auto order_ok = [&](size_t j) {
-          const uint8_t* cur = &es[i_up_q].data[j * D];
-          for (size_t o = 0; o < N_bot; o++)
-            if (o != j && std::memcmp(&es[i_up_q].data[o * D], cur, D) == 0) return false;
-          return true;
-        };
-        for (size_t j = 0; j < N_bot; j++) {
-          int8_t* urow = reinterpret_cast<int8_t*>(&es[i_up_q].data[j * D]);
-          float sc_orig = bf16_val(up_sc_mut[j]);
-          uint16_t b_new = (alpha_g > 1.0) ? f32_to_bf16_4bit(float(sc_orig * alpha_g)) : up_sc_mut[j];
-          float sc_new = bf16_val(b_new);
-          double inv_alpha = (sc_new > 0.0f && sc_orig > 0.0f) ? (double(sc_orig) / double(sc_new)) : 1.0;
-          up_sc_mut[j] = b_new;
-          std::vector<int> raw_u(D);
-          std::vector<double> orig_u(D);
-          double sq_orig = 0.0;
-          int r_nnz = 0;
-          for (size_t d = 0; d < D; d++) {
-            raw_u[d] = urow[d];
-            if (urow[d]) r_nnz++;
-            orig_u[d] = double(urow[d]) * inv_alpha;
-            sq_orig += orig_u[d] * orig_u[d];
-          }
-          if (sq_orig <= 0.0) continue;
-          double w_sq = w_sq_g_k / sq_orig, w_dot = w_sq_g_k / sq_orig, w_sum = 2.0 / double(D);
-          double dsq = 0.0, ddot = 0.0, dsum = 0.0;
-          for (size_t c = 0; c < D; c++) {
-            double err0 = double(urow[c]) - orig_u[c];
-            dsq += double(urow[c]) * urow[c] - orig_u[c] * orig_u[c];
-            ddot += err0 * orig_u[c];
-            dsum += err0;
-          }
-          auto eval_cost = [&](size_t c, int v_cur, int v_new) {
-            double dv = v_new - v_cur;
-            double e_cur = v_cur - orig_u[c], e_new = v_new - orig_u[c];
-            double d_sq_new = dsq + (double(v_new) * v_new - double(v_cur) * v_cur);
-            double d_dot_new = ddot + dv * orig_u[c];
-            double d_sum_new = dsum + dv;
-            return (e_new * e_new - e_cur * e_cur)
-                 + w_sq * (d_sq_new * d_sq_new - dsq * dsq)
-                 + w_dot * (d_dot_new * d_dot_new - ddot * ddot)
-                 + w_sum * (d_sum_new * d_sum_new - dsum * dsum)
-                 + lam_g * (r_bits(v_new) - r_bits(v_cur));
-          };
-          auto snap_u = [&](size_t c, int vn_lo, int vn_hi) {
-            int v = urow[c];
-            int vn1 = (eval_cost(c, v, vn_hi) <= eval_cost(c, v, vn_lo)) ? vn_hi : vn_lo;
-            if (vn1 == 0 && v != 0 && r_nnz <= 1) vn1 = vn_hi;
-            int vn2 = (vn1 == vn_hi) ? vn_lo : vn_hi;
-            if (vn2 == 0 && v != 0 && r_nnz <= 1) vn2 = vn_hi;
-            int vn = v;
-            urow[c] = int8_t(vn1);
-            if (order_ok(j)) vn = vn1;
-            else {
-              urow[c] = int8_t(vn2);
-              if (order_ok(j)) vn = vn2;
-              else urow[c] = int8_t(v);
-            }
-            if (vn == 0 && v != 0) r_nnz--;
-            double dv = vn - v;
-            dsq += double(vn) * vn - double(v) * v;
-            ddot += dv * orig_u[c];
-            dsum += dv;
-            urow[c] = int8_t(vn);
-          };
-          std::vector<size_t> c1, c35, c247;
-          for (size_t c = 0; c < D; c++) {
-            int a = std::abs(raw_u[c]);
-            if (a == 1) c1.push_back(c);
-            else if (a == 3 || a == 5 || a == 6) c35.push_back(c);
-            else if (a == 2 || a == 4 || a == 7) c247.push_back(c);
-          }
-          for (size_t c : c1) snap_u(c, 0, 2 * ((raw_u[c] > 0) ? 1 : -1));
-          for (size_t c : c35) {
-            int s_u = (raw_u[c] > 0) ? 1 : -1, a = std::abs(raw_u[c]);
-            int lo = (a == 3) ? 2 : 4, hi = (a == 3) ? 4 : 7;
-            snap_u(c, s_u * lo, s_u * hi);
-          }
-          if (lam_g == 0.0 && alpha_g == 1.0) {
-            for (int pass = 0; pass < 4; pass++) {
-              for (size_t c : c1) {
-                int s_u = (raw_u[c] > 0) ? 1 : -1, v_cur = urow[c], v_alt = (v_cur == 0) ? (2 * s_u) : 0;
-                if (eval_cost(c, v_cur, v_alt) < -1e-12) {
-                  urow[c] = int8_t(v_alt);
-                  if (order_ok(j)) {
-                    double d_alt = v_alt - v_cur;
-                    dsq += double(v_alt) * v_alt - double(v_cur) * v_cur;
-                    ddot += d_alt * orig_u[c];
-                    dsum += d_alt;
-                  } else urow[c] = int8_t(v_cur);
-                }
-              }
-              for (size_t c : c35) {
-                int s_u = (raw_u[c] > 0) ? 1 : -1, a = std::abs(raw_u[c]), v_cur = urow[c];
-                int lo = (a == 3) ? 2 : 4, hi = (a == 3) ? 4 : 7;
-                int v_alt = (v_cur == s_u * lo) ? (s_u * hi) : (s_u * lo);
-                if (eval_cost(c, v_cur, v_alt) < -1e-12) {
-                  urow[c] = int8_t(v_alt);
-                  if (order_ok(j)) {
-                    double d_alt = v_alt - v_cur;
-                    dsq += double(v_alt) * v_alt - double(v_cur) * v_cur;
-                    ddot += d_alt * orig_u[c];
-                    dsum += d_alt;
-                  } else urow[c] = int8_t(v_cur);
-                }
-              }
-            }
-          } else {
-            auto try_multi_gup = [&](size_t c) {
-              int a = std::abs(raw_u[c]);
-              if (a == 0) return;
-              int s_u = (raw_u[c] > 0) ? 1 : -1, v_cur = urow[c];
-              int hi = (a <= 2) ? 2 : ((a <= 4) ? 4 : 7);
-              int lo_min = (min_lv_35 && a >= 5) ? 2 : ((min_lv_35 == 2 && a >= 3) ? 2 : 0);
-              const int levels[4] = {0, 2 * s_u, 4 * s_u, 7 * s_u};
-              int best_v = v_cur;
-              double best_cost = -1e-12;
-              for (int lv : levels) {
-                if (std::abs(lv) > hi || std::abs(lv) < lo_min || lv == v_cur) continue;
-                if (lv == 0 && v_cur != 0 && r_nnz <= 1) continue;
-                double c_lv = eval_cost(c, v_cur, lv);
-                if (c_lv < best_cost) {
-                  urow[c] = int8_t(lv);
-                  if (order_ok(j)) { best_cost = c_lv; best_v = lv; }
-                  urow[c] = int8_t(v_cur);
-                }
-              }
-              if (best_v != v_cur) {
-                if (best_v == 0 && v_cur != 0) r_nnz--;
-                else if (best_v != 0 && v_cur == 0) r_nnz++;
-                double d_alt = best_v - v_cur;
-                dsq += double(best_v) * best_v - double(v_cur) * v_cur;
-                ddot += d_alt * orig_u[c];
-                dsum += d_alt;
-                urow[c] = int8_t(best_v);
-              }
-            };
-            for (int pass = 0; pass < 4; pass++) {
-              for (size_t c : c1) try_multi_gup(c);
-              for (size_t c : c35) try_multi_gup(c);
-              for (size_t c : c247) try_multi_gup(c);
+        for (int pass = 0; pass < 3; pass++) {
+          for (size_t c : cands1) {
+            int s = (orig_w[c] > 0) ? 1 : -1, v_cur = drow[c], v_alt = (v_cur == 0) ? (2 * s) : 0;
+            double d_alt = v_alt - v_cur;
+            if (2.0 * d_alt * g[c] + d_alt * d_alt * cov[c * N_neur + c] < -1e-12) {
+              drow[c] = int8_t(v_alt);
+              const double* cov_c = &cov[c * N_neur];
+              for (size_t j = 0; j < N_neur; j++) g[j] += d_alt * cov_c[j];
             }
           }
-        }
-        std::vector<int> idx(N_bot);
-        for (size_t j = 0; j < N_bot; j++) idx[j] = int(j);
-        std::sort(idx.begin(), idx.end(), [&](int x, int y) {
-          return std::memcmp(&es[i_up_q].data[size_t(x) * D], &es[i_up_q].data[size_t(y) * D], D) < 0;
-        });
-        std::vector<int> perm(N_bot);
-        for (size_t j = 0; j < N_bot; j++) {
-          uint32_t d = bot_digs[j];
-          perm[j] = idx[d];
-          idx.erase(idx.begin() + d);
-        }
-        for (const auto& G : gs) {
-          if (G.key == i_up_q) {
-            apply_perm(es, G, perm);
-            break;
-          }
-        }
-        std::vector<double> old_u = u_orig;
-        for (size_t j = 0; j < N_bot; j++)
-          std::memcpy(&u_orig[j * D], &old_u[size_t(perm[j]) * D], D * sizeof(double));
-        const uint16_t* up_sc = reinterpret_cast<const uint16_t*>(es[i_up_s].data.data());
-        std::vector<double> u_new(N_bot * D, 0.0), bot_imp(N_bot, 0.0), bot_orig_imp(N_bot, 0.0);
-        for (size_t j = 0; j < N_bot; j++) {
-          double sc = bf16_val(up_sc[j]);
-          const int8_t* urow = reinterpret_cast<const int8_t*>(&es[i_up_q].data[j * D]);
-          for (size_t d = 0; d < D; d++) {
-            double v = sc * urow[d];
-            u_new[j * D + d] = v;
-            bot_imp[j] += v * v;
-            bot_orig_imp[j] += u_orig[j * D + d] * u_orig[j * D + d];
-          }
-        }
-        std::vector<double> cov(N_bot * N_bot, 0.0), cov_cross(N_bot * N_bot, 0.0);
-        for (size_t i = 0; i < N_bot; i++) {
-          for (size_t j = 0; j < N_bot; j++) {
-            double s_nn = 0.0, s_no = 0.0;
-            for (size_t d = 0; d < D; d++) {
-              s_nn += u_new[i * D + d] * u_new[j * D + d];
-              s_no += u_new[i * D + d] * u_orig[j * D + d];
-            }
-            if (i == j) {
-              s_nn += 1e-2 * bot_imp[i];
-              s_no += 1e-2 * std::sqrt(bot_imp[i] * bot_orig_imp[i]);
-            }
-            cov[i * N_bot + j] = s_nn;
-            cov_cross[i * N_bot + j] = s_no;
-          }
-        }
-        double mean_cov = 0.0;
-        for (size_t j = 0; j < N_bot; j++) mean_cov += cov[j * N_bot + j];
-        mean_cov /= double(N_bot);
-        for (size_t r = 0; r < D; r++) {
-          int8_t* drow = reinterpret_cast<int8_t*>(&es[i_dn_q].data[r * N_bot]);
-          double inv_alpha_dn = 1.0;
-          double alpha_g_dn = 1.0 + 1.0 * (alpha_g - 1.0);
-          double lam_g_dn = 1.0 * lam_g;
-          if (alpha_g_dn > 1.0) {
-            float sc_orig = bf16_val(dn_sc_mut[r]);
-            uint16_t b_new = f32_to_bf16_4bit(float(sc_orig * alpha_g_dn));
-            float sc_new = bf16_val(b_new);
-            if (sc_new > 0.0f && sc_orig > 0.0f) inv_alpha_dn = double(sc_orig) / double(sc_new);
-            dn_sc_mut[r] = b_new;
-          }
-          std::vector<int> orig_w(N_bot);
-          int r_nnz = 0;
-          for (size_t j = 0; j < N_bot; j++) { orig_w[j] = drow[j]; if (drow[j]) r_nnz++; }
-          if (r_nnz == 0) continue;
-          std::vector<double> g(N_bot, 0.0);
-          for (size_t i = 0; i < N_bot; i++) {
-            double s_g = 0.0;
-            for (size_t j = 0; j < N_bot; j++)
-              s_g += (cov[i * N_bot + j] - inv_alpha_dn * cov_cross[i * N_bot + j]) * orig_w[j];
-            g[i] = s_g;
-          }
-          auto snap_col = [&](size_t c, int vn_lo, int vn_hi) {
-            int v = drow[c];
-            double d_lo = vn_lo - v, d_hi = vn_hi - v, c_cc = cov[c * N_bot + c];
-            double cost_hi = 2.0 * d_hi * g[c] + d_hi * d_hi * c_cc + lam_g_dn * mean_cov * r_bits(vn_hi);
-            double cost_lo = 2.0 * d_lo * g[c] + d_lo * d_lo * c_cc + lam_g_dn * mean_cov * r_bits(vn_lo);
-            int vn = (cost_hi <= cost_lo) ? vn_hi : vn_lo;
-            if (vn == 0 && v != 0 && r_nnz <= 1) vn = vn_hi;
-            if (vn == 0 && v != 0) r_nnz--;
-            double dv = vn - v;
-            drow[c] = int8_t(vn);
-            const double* cov_c = &cov[c * N_bot];
-            for (size_t j = 0; j < N_bot; j++) g[j] += dv * cov_c[j];
-          };
-          std::vector<size_t> c1, c35, c247;
-          for (size_t c = 0; c < N_bot; c++) {
-            int a = std::abs(int(drow[c]));
-            if (a == 1) c1.push_back(c);
-            else if (a == 3 || a == 5 || a == 6) c35.push_back(c);
-            else if (a == 2 || a == 4 || a == 7) c247.push_back(c);
-          }
-          auto cmp_c = [&](size_t a, size_t b) { return bot_imp[a] < bot_imp[b]; };
-          std::sort(c1.begin(), c1.end(), cmp_c);
-          std::sort(c35.begin(), c35.end(), cmp_c);
-          std::sort(c247.begin(), c247.end(), cmp_c);
-          for (size_t c : c1) snap_col(c, 0, 2 * ((drow[c] > 0) ? 1 : -1));
-          for (size_t c : c35) {
-            int s = (drow[c] > 0) ? 1 : -1, a = std::abs(int(drow[c]));
-            int lo = (a == 3) ? 2 : 4, hi = (a == 3) ? 4 : 7;
-            snap_col(c, s * lo, s * hi);
-          }
-          if (lam_g == 0.0 && alpha_g == 1.0) {
-            for (int pass = 0; pass < 4; pass++) {
-              for (size_t c : c1) {
-                int s = (orig_w[c] > 0) ? 1 : -1, v_cur = drow[c], v_alt = (v_cur == 0) ? (2 * s) : 0;
-                double d_alt = v_alt - v_cur;
-                if (2.0 * d_alt * g[c] + d_alt * d_alt * cov[c * N_bot + c] < -1e-12) {
-                  drow[c] = int8_t(v_alt);
-                  const double* cov_c = &cov[c * N_bot];
-                  for (size_t j = 0; j < N_bot; j++) g[j] += d_alt * cov_c[j];
-                }
-              }
-              for (size_t c : c35) {
-                int s = (orig_w[c] > 0) ? 1 : -1, a = std::abs(orig_w[c]), v_cur = drow[c];
-                int lo = (a == 3) ? 2 : 4, hi = (a == 3) ? 4 : 7;
-                int v_alt = (v_cur == s * lo) ? (s * hi) : (s * lo);
-                double d_alt = v_alt - v_cur;
-                if (2.0 * d_alt * g[c] + d_alt * d_alt * cov[c * N_bot + c] < -1e-12) {
-                  drow[c] = int8_t(v_alt);
-                  const double* cov_c = &cov[c * N_bot];
-                  for (size_t j = 0; j < N_bot; j++) g[j] += d_alt * cov_c[j];
-                }
-              }
-            }
-          } else {
-            auto try_multi_gdn = [&](size_t c) {
-              int a = std::abs(orig_w[c]);
-              if (a == 0) return;
-              int s = (orig_w[c] > 0) ? 1 : -1, v_cur = drow[c];
-              int hi = (a <= 2) ? 2 : ((a <= 4) ? 4 : 7);
-              int lo_min = (min_lv_35 && a >= 5) ? 2 : ((min_lv_35 == 2 && a >= 3) ? 2 : 0);
-              const int levels[4] = {0, 2 * s, 4 * s, 7 * s};
-              int best_v = v_cur;
-              double best_cost = -1e-12;
-              for (int lv : levels) {
-                if (std::abs(lv) > hi || std::abs(lv) < lo_min || lv == v_cur) continue;
-                if (lv == 0 && v_cur != 0 && r_nnz <= 1) continue;
-                double d_alt = lv - v_cur;
-                double c_lv = 2.0 * d_alt * g[c] + d_alt * d_alt * cov[c * N_bot + c] + lam_g_dn * mean_cov * (r_bits(lv) - r_bits(v_cur));
-                if (c_lv < best_cost) { best_cost = c_lv; best_v = lv; }
-              }
-              if (best_v != v_cur) {
-                if (best_v == 0 && v_cur != 0) r_nnz--;
-                else if (best_v != 0 && v_cur == 0) r_nnz++;
-                double d_alt = best_v - v_cur;
-                drow[c] = int8_t(best_v);
-                const double* cov_c = &cov[c * N_bot];
-                for (size_t j = 0; j < N_bot; j++) g[j] += d_alt * cov_c[j];
-              }
-            };
-            for (int pass = 0; pass < 4; pass++) {
-              for (size_t c : c1) try_multi_gdn(c);
-              for (size_t c : c35) try_multi_gdn(c);
-              for (size_t c : c247) try_multi_gdn(c);
+          for (size_t c : cands356) {
+            int s = (orig_w[c] > 0) ? 1 : -1, a = std::abs(orig_w[c]), v_cur = drow[c];
+            int lo = (a == 3) ? 2 : 4;
+            int hi = (a == 3) ? 4 : 7;
+            int v_alt = (v_cur == s * lo) ? (s * hi) : (s * lo);
+            double d_alt = v_alt - v_cur;
+            if (2.0 * d_alt * g[c] + d_alt * d_alt * cov[c * N_neur + c] < -1e-12) {
+              drow[c] = int8_t(v_alt);
+              const double* cov_c = &cov[c * N_neur];
+              for (size_t j = 0; j < N_neur; j++) g[j] += d_alt * cov_c[j];
             }
           }
         }
       }
     }
-
-    // QAT snapping for query_projection and key_projection in blocks >= qk_min_blk
-    int qk_min_blk = (argc >= 8) ? std::atoi(argv[7]) : 0;
-    int o_min_blk = (argc >= 9) ? std::atoi(argv[8]) : 0;
-    int v_min_blk = (argc >= 10) ? std::atoi(argv[9]) : 0;
-    #pragma omp parallel for schedule(dynamic)
-    for (int blk = qk_min_blk; blk < 16; blk++) {
-      std::string pref = "blocks." + std::to_string(blk) + ".attention.";
-      int i_qq = -1, i_qs = -1, i_kq = -1, i_ks = -1;
-      for (size_t i = 0; i <= last; i++) {
-        if (es[i].name == pref + "query_projection.weight.q") i_qq = int(i);
-        if (es[i].name == pref + "query_projection.weight.scale") i_qs = int(i);
-        if (es[i].name == pref + "key_projection.weight.q") i_kq = int(i);
-        if (es[i].name == pref + "key_projection.weight.scale") i_ks = int(i);
-      }
-      if (i_qq < 0 || i_qs < 0 || i_kq < 0 || i_ks < 0) continue;
-      const size_t D = 192;
-      const size_t Rk = es[i_kq].rows();
-      std::vector<int8_t> k_orig_all(es[i_kq].data.begin(), es[i_kq].data.end());
-      std::vector<uint16_t> k_sc_orig_all(Rk);
-      std::memcpy(k_sc_orig_all.data(), es[i_ks].data.data(), Rk * sizeof(uint16_t));
-      for (int idx_q : {i_kq, i_qq}) {
-        int idx_s = (idx_q == i_kq) ? i_ks : i_qs;
-        double cur_lam_qk = (idx_q == i_qq) ? (1.0 * lam_qk) : lam_qk;
-        double cur_alpha_qk = (idx_q == i_qq) ? (1.0 + 1.0 * (alpha_qk - 1.0)) : alpha_qk;
-        uint16_t* sc_mut = reinterpret_cast<uint16_t*>(es[idx_s].data.data());
-        size_t R = es[idx_q].rows();
-        for (size_t r = 0; r < R; r++) {
-          int8_t* row = reinterpret_cast<int8_t*>(&es[idx_q].data[r * D]);
-          int r_nnz = 0;
-          for (size_t d = 0; d < D; d++) if (row[d]) r_nnz++;
-          if (r_nnz == 0) continue;
-          double inv_alpha = 1.0;
-          if (cur_alpha_qk > 1.0) {
-            float sc_orig = bf16_val(sc_mut[r]);
-            uint16_t b_new = f32_to_bf16_4bit(float(sc_orig * cur_alpha_qk));
-            float sc_new = bf16_val(b_new);
-            if (sc_new > 0.0f && sc_orig > 0.0f) inv_alpha = double(sc_orig) / double(sc_new);
-            sc_mut[r] = b_new;
-          }
-          std::vector<int> raw_u(D);
-          std::vector<double> orig_u(D);
-          double sq_orig = 0.0;
-          for (size_t d = 0; d < D; d++) {
-            raw_u[d] = row[d];
-            orig_u[d] = double(row[d]) * inv_alpha;
-            sq_orig += orig_u[d] * orig_u[d];
-          }
-          if (sq_orig <= 0.0) continue;
-          size_t rk = (Rk == 64) ? (r % 64) : r;
-          const int8_t* k_new_row = reinterpret_cast<const int8_t*>(&es[i_kq].data[rk * D]);
-          const int8_t* k_old_row = &k_orig_all[rk * D];
-          double k_ratio = 1.0;
-          if (idx_q == i_qq && alpha_qk > 1.0) {
-            float ks_old = bf16_val(k_sc_orig_all[rk]);
-            float ks_new = bf16_val(reinterpret_cast<const uint16_t*>(es[i_ks].data.data())[rk]);
-            if (ks_new > 0.0f && ks_old > 0.0f) k_ratio = double(ks_old) / double(ks_new);
-          }
-          double sq_k = 0.0;
-          double dpk0 = 0.0;
-          if (idx_q == i_qq) {
-            for (size_t d = 0; d < D; d++) {
-              sq_k += double(k_new_row[d]) * k_new_row[d];
-              dpk0 += double(raw_u[d]) * double(k_new_row[d]) - orig_u[d] * (k_ratio * double(k_old_row[d]));
-            }
-          }
-          double w_sq = w_sq_qk_k / sq_orig, w_dot = w_sq_qk_k / sq_orig, w_sum = 2.0 / double(D);
-          double w_pk = (idx_q == i_qq && sq_k > 0.0) ? (0.5 * w_sq_qk_k / sq_k) : 0.0;
-          double dsq = 0.0, ddot = 0.0, dsum = 0.0, dpk = dpk0;
-          for (size_t c = 0; c < D; c++) {
-            double err0 = double(row[c]) - orig_u[c];
-            dsq += double(row[c]) * row[c] - orig_u[c] * orig_u[c];
-            ddot += err0 * orig_u[c];
-            dsum += err0;
-          }
-          auto eval_cost = [&](size_t c, int v_cur, int v_new) {
-            double dv = v_new - v_cur;
-            double e_cur = v_cur - orig_u[c], e_new = v_new - orig_u[c];
-            double d_sq_new = dsq + (double(v_new) * v_new - double(v_cur) * v_cur);
-            double d_dot_new = ddot + dv * orig_u[c];
-            double d_sum_new = dsum + dv;
-            double d_pk_new = dpk + ((idx_q == i_qq) ? dv * double(k_new_row[c]) : 0.0);
-            return (e_new * e_new - e_cur * e_cur)
-                 + w_sq * (d_sq_new * d_sq_new - dsq * dsq)
-                 + w_dot * (d_dot_new * d_dot_new - ddot * ddot)
-                 + w_sum * (d_sum_new * d_sum_new - dsum * dsum)
-                 + w_pk * (d_pk_new * d_pk_new - dpk * dpk)
-                 + cur_lam_qk * (r_bits(v_new) - r_bits(v_cur));
-          };
-          auto snap_u = [&](size_t c, int vn_lo, int vn_hi) {
-            int v = row[c];
-            int vn = (eval_cost(c, v, vn_hi) <= eval_cost(c, v, vn_lo)) ? vn_hi : vn_lo;
-            if (vn == 0 && v != 0 && r_nnz <= 1) vn = vn_hi;
-            if (vn == 0 && v != 0) r_nnz--;
-            double dv = vn - v;
-            dsq += double(vn) * vn - double(v) * v;
-            ddot += dv * orig_u[c];
-            dsum += dv;
-            if (idx_q == i_qq) dpk += dv * double(k_new_row[c]);
-            row[c] = int8_t(vn);
-          };
-          std::vector<size_t> c1, c35, c247;
-          for (size_t c = 0; c < D; c++) {
-            int a = std::abs(raw_u[c]);
-            if (a == 1) c1.push_back(c);
-            else if (a == 3 || a == 5 || a == 6) c35.push_back(c);
-            else if (a == 2 || a == 4 || a == 7) c247.push_back(c);
-          }
-          for (size_t c : c1) snap_u(c, 0, 2 * ((raw_u[c] > 0) ? 1 : -1));
-          for (size_t c : c35) {
-            int s_u = (raw_u[c] > 0) ? 1 : -1, a = std::abs(raw_u[c]);
-            int lo = (a == 3) ? 2 : 4, hi = (a == 3) ? 4 : 7;
-            snap_u(c, s_u * lo, s_u * hi);
-          }
-          if (lam_qk == 0.0 && alpha_qk == 1.0) {
-            for (int pass = 0; pass < 4; pass++) {
-              for (size_t c : c1) {
-                int s_u = (raw_u[c] > 0) ? 1 : -1, v_cur = row[c], v_alt = (v_cur == 0) ? (2 * s_u) : 0;
-                if (eval_cost(c, v_cur, v_alt) < -1e-12) {
-                  double d_alt = v_alt - v_cur;
-                  dsq += double(v_alt) * v_alt - double(v_cur) * v_cur;
-                  ddot += d_alt * orig_u[c];
-                  dsum += d_alt;
-                  if (idx_q == i_qq) dpk += d_alt * double(k_new_row[c]);
-                  row[c] = int8_t(v_alt);
-                }
-              }
-              for (size_t c : c35) {
-                int s_u = (raw_u[c] > 0) ? 1 : -1, a = std::abs(raw_u[c]), v_cur = row[c];
-                int lo = (a == 3) ? 2 : 4, hi = (a == 3) ? 4 : 7;
-                int v_alt = (v_cur == s_u * lo) ? (s_u * hi) : (s_u * lo);
-                if (eval_cost(c, v_cur, v_alt) < -1e-12) {
-                  double d_alt = v_alt - v_cur;
-                  dsq += double(v_alt) * v_alt - double(v_cur) * v_cur;
-                  ddot += d_alt * orig_u[c];
-                  dsum += d_alt;
-                  if (idx_q == i_qq) dpk += d_alt * double(k_new_row[c]);
-                  row[c] = int8_t(v_alt);
-                }
-              }
-            }
-          } else {
-            auto try_multi_qk = [&](size_t c) {
-              int a = std::abs(raw_u[c]);
-              if (a == 0) return;
-              int s_u = (raw_u[c] > 0) ? 1 : -1, v_cur = row[c];
-              int hi = (a <= 2) ? 2 : ((a <= 4) ? 4 : 7);
-              int lo_min = (min_lv_35 && a >= 5) ? 2 : ((min_lv_35 == 2 && a >= 3) ? 2 : 0);
-              const int levels[4] = {0, 2 * s_u, 4 * s_u, 7 * s_u};
-              int best_v = v_cur;
-              double best_cost = -1e-12;
-              for (int lv : levels) {
-                if (std::abs(lv) > hi || std::abs(lv) < lo_min || lv == v_cur) continue;
-                if (lv == 0 && v_cur != 0 && r_nnz <= 1) continue;
-                double c_lv = eval_cost(c, v_cur, lv);
-                if (c_lv < best_cost) { best_cost = c_lv; best_v = lv; }
-              }
-              if (best_v != v_cur) {
-                if (best_v == 0 && v_cur != 0) r_nnz--;
-                else if (best_v != 0 && v_cur == 0) r_nnz++;
-                double d_alt = best_v - v_cur;
-                dsq += double(best_v) * best_v - double(v_cur) * v_cur;
-                ddot += d_alt * orig_u[c];
-                dsum += d_alt;
-                if (idx_q == i_qq) dpk += d_alt * double(k_new_row[c]);
-                row[c] = int8_t(best_v);
-              }
-            };
-            for (int pass = 0; pass < 4; pass++) {
-              for (size_t c : c1) try_multi_qk(c);
-              for (size_t c : c35) try_multi_qk(c);
-              for (size_t c : c247) try_multi_qk(c);
-            }
-          }
-        }
-      }
-    }
-    // Coupled QAT snapping for value_projection and output_projection in blocks >= vo_min_blk
-    #pragma omp parallel for schedule(dynamic)
-    for (int blk = std::min(o_min_blk, v_min_blk); blk < 16; blk++) {
-      std::string pref = "blocks." + std::to_string(blk) + ".attention.";
-      int i_vq = -1, i_vs = -1, i_oq = -1, i_os = -1;
-      for (size_t i = 0; i <= last; i++) {
-        if (es[i].name == pref + "value_projection.weight.q") i_vq = int(i);
-        if (es[i].name == pref + "value_projection.weight.scale") i_vs = int(i);
-        if (es[i].name == pref + "output_projection.weight.q") i_oq = int(i);
-        if (es[i].name == pref + "output_projection.weight.scale") i_os = int(i);
-      }
-      if (i_vq < 0 || i_vs < 0 || i_oq < 0 || i_os < 0) continue;
-      const size_t Rv = es[i_vq].rows(), D = 192;
-      uint16_t* v_sc_mut = reinterpret_cast<uint16_t*>(es[i_vs].data.data());
-      uint16_t* o_sc_mut = reinterpret_cast<uint16_t*>(es[i_os].data.data());
-      std::vector<uint32_t> v_digs(64, 0);
-      for (size_t k = 0; k < 64; k++) {
-        uint32_t c = 0;
-        for (size_t j = k + 1; j < 64; j++)
-          c += std::memcmp(&es[i_vq].data[j * D], &es[i_vq].data[k * D], D) < 0;
-        v_digs[k] = c;
-      }
-      int i_vc = -1, i_wn = -1;
-      for (size_t i = 0; i <= last; i++) {
-        if (es[i].name == pref + "value_convolution.weight") i_vc = int(i);
-        if (es[i].name == pref + "output_fused_norm_gate.weight") i_wn = int(i);
-      }
-      std::vector<double> ch_mult(Rv, 1.0);
-      if (i_vc >= 0 && i_wn >= 0) {
-        const float* vc = reinterpret_cast<const float*>(es[i_vc].data.data());
-        const float* wn = reinterpret_cast<const float*>(es[i_wn].data.data());
-        for (size_t j = 0; j < Rv; j++) {
-          double csq = 0.0;
-          for (size_t t = 0; t < 4; t++) csq += double(vc[j * 4 + t]) * vc[j * 4 + t];
-          ch_mult[j] = std::sqrt(csq + 1e-6) * std::abs(double(wn[j % 64]));
-        }
-      }
-      std::vector<double> v_orig(Rv * D, 0.0);
-      for (size_t j = 0; j < Rv; j++) {
-        double sc = bf16_val(v_sc_mut[j]) * ch_mult[j];
-        const int8_t* vrow = reinterpret_cast<const int8_t*>(&es[i_vq].data[j * D]);
-        for (size_t d = 0; d < D; d++) v_orig[j * D + d] = sc * vrow[d];
-      }
-      auto order_ok = [&](size_t j) {
-        if (j >= 64) return true;
-        const uint8_t* cur = &es[i_vq].data[j * D];
-        for (size_t o = 0; o < 64; o++)
-          if (o != j && std::memcmp(&es[i_vq].data[o * D], cur, D) == 0) return false;
-        return true;
-      };
-      if (blk >= v_min_blk) {
-      for (size_t j = 0; j < Rv; j++) {
-        int8_t* vrow = reinterpret_cast<int8_t*>(&es[i_vq].data[j * D]);
-        int r_nnz = 0;
-        for (size_t d = 0; d < D; d++) if (vrow[d]) r_nnz++;
-        if (r_nnz == 0) continue;
-        double inv_alpha = 1.0;
-        if (alpha_v > 1.0) {
-          float sc_orig = bf16_val(v_sc_mut[j]);
-          uint16_t b_new = f32_to_bf16_4bit(float(sc_orig * alpha_v));
-          float sc_new = bf16_val(b_new);
-          if (sc_new > 0.0f && sc_orig > 0.0f) inv_alpha = double(sc_orig) / double(sc_new);
-          v_sc_mut[j] = b_new;
-        }
-        std::vector<int> raw_u(D);
-        std::vector<double> orig_u(D);
-        double sq_orig = 0.0;
-        for (size_t d = 0; d < D; d++) {
-          raw_u[d] = vrow[d];
-          orig_u[d] = double(vrow[d]) * inv_alpha;
-          sq_orig += orig_u[d] * orig_u[d];
-        }
-        if (sq_orig <= 0.0) continue;
-        double w_sq = w_sq_v_k / sq_orig, w_dot = w_sq_v_k / sq_orig, w_sum = 2.0 / double(D);
-        double dsq = 0.0, ddot = 0.0, dsum = 0.0;
-        for (size_t c = 0; c < D; c++) {
-          double err0 = double(vrow[c]) - orig_u[c];
-          dsq += double(vrow[c]) * vrow[c] - orig_u[c] * orig_u[c];
-          ddot += err0 * orig_u[c];
-          dsum += err0;
-        }
-        auto eval_cost = [&](size_t c, int v_cur, int v_new) {
-          double dv = v_new - v_cur;
-          double e_cur = v_cur - orig_u[c], e_new = v_new - orig_u[c];
-          double d_sq_new = dsq + (double(v_new) * v_new - double(v_cur) * v_cur);
-          double d_dot_new = ddot + dv * orig_u[c];
-          double d_sum_new = dsum + dv;
-          return (e_new * e_new - e_cur * e_cur)
-               + w_sq * (d_sq_new * d_sq_new - dsq * dsq)
-               + w_dot * (d_dot_new * d_dot_new - ddot * ddot)
-               + w_sum * (d_sum_new * d_sum_new - dsum * dsum)
-               + lam_v * (r_bits(v_new) - r_bits(v_cur));
-        };
-        auto snap_u = [&](size_t c, int vn_lo, int vn_hi) {
-          int v = vrow[c];
-          int vn1 = (eval_cost(c, v, vn_hi) <= eval_cost(c, v, vn_lo)) ? vn_hi : vn_lo;
-          if (vn1 == 0 && v != 0 && r_nnz <= 1) vn1 = vn_hi;
-          int vn2 = (vn1 == vn_hi) ? vn_lo : vn_hi;
-          if (vn2 == 0 && v != 0 && r_nnz <= 1) vn2 = vn_hi;
-          int vn = v;
-          vrow[c] = int8_t(vn1);
-          if (order_ok(j)) vn = vn1;
-          else {
-            vrow[c] = int8_t(vn2);
-            if (order_ok(j)) vn = vn2;
-            else vrow[c] = int8_t(v);
-          }
-          if (vn == 0 && v != 0) r_nnz--;
-          double dv = vn - v;
-          dsq += double(vn) * vn - double(v) * v;
-          ddot += dv * orig_u[c];
-          dsum += dv;
-          vrow[c] = int8_t(vn);
-        };
-        std::vector<size_t> c1, c35, c247;
-        for (size_t c = 0; c < D; c++) {
-          int a = std::abs(raw_u[c]);
-          if (a == 1) c1.push_back(c);
-          else if (a == 3 || a == 5 || a == 6) c35.push_back(c);
-          else if (a == 2 || a == 4 || a == 7) c247.push_back(c);
-        }
-        for (size_t c : c1) snap_u(c, 0, 2 * ((raw_u[c] > 0) ? 1 : -1));
-        for (size_t c : c35) {
-          int s_u = (raw_u[c] > 0) ? 1 : -1, a = std::abs(raw_u[c]);
-          int lo = (a == 3) ? 2 : 4, hi = (a == 3) ? 4 : 7;
-          snap_u(c, s_u * lo, s_u * hi);
-        }
-        if (lam_v == 0.0 && alpha_v == 1.0) {
-          for (int pass = 0; pass < 4; pass++) {
-            for (size_t c : c1) {
-              int s_u = (raw_u[c] > 0) ? 1 : -1, v_cur = vrow[c], v_alt = (v_cur == 0) ? (2 * s_u) : 0;
-              if (eval_cost(c, v_cur, v_alt) < -1e-12) {
-                vrow[c] = int8_t(v_alt);
-                if (order_ok(j)) {
-                  double d_alt = v_alt - v_cur;
-                  dsq += double(v_alt) * v_alt - double(v_cur) * v_cur;
-                  ddot += d_alt * orig_u[c];
-                  dsum += d_alt;
-                } else vrow[c] = int8_t(v_cur);
-              }
-            }
-            for (size_t c : c35) {
-              int s_u = (raw_u[c] > 0) ? 1 : -1, a = std::abs(raw_u[c]), v_cur = vrow[c];
-              int lo = (a == 3) ? 2 : 4, hi = (a == 3) ? 4 : 7;
-              int v_alt = (v_cur == s_u * lo) ? (s_u * hi) : (s_u * lo);
-              if (eval_cost(c, v_cur, v_alt) < -1e-12) {
-                vrow[c] = int8_t(v_alt);
-                if (order_ok(j)) {
-                  double d_alt = v_alt - v_cur;
-                  dsq += double(v_alt) * v_alt - double(v_cur) * v_cur;
-                  ddot += d_alt * orig_u[c];
-                  dsum += d_alt;
-                } else vrow[c] = int8_t(v_cur);
-              }
-            }
-          }
-        } else {
-          auto try_multi_v = [&](size_t c) {
-            int a = std::abs(raw_u[c]);
-            if (a == 0) return;
-            int s_u = (raw_u[c] > 0) ? 1 : -1, v_cur = vrow[c];
-            int hi = (a <= 2) ? 2 : ((a <= 4) ? 4 : 7);
-            int lo_min = (min_lv_35 && a >= 5) ? 2 : ((min_lv_35 == 2 && a >= 3) ? 2 : 0);
-            const int levels[4] = {0, 2 * s_u, 4 * s_u, 7 * s_u};
-            int best_v = v_cur;
-            double best_cost = -1e-12;
-            for (int lv : levels) {
-              if (std::abs(lv) > hi || std::abs(lv) < lo_min || lv == v_cur) continue;
-              if (lv == 0 && v_cur != 0 && r_nnz <= 1) continue;
-              double c_lv = eval_cost(c, v_cur, lv);
-              if (c_lv < best_cost) {
-                vrow[c] = int8_t(lv);
-                if (order_ok(j)) { best_cost = c_lv; best_v = lv; }
-                vrow[c] = int8_t(v_cur);
-              }
-            }
-            if (best_v != v_cur) {
-              if (best_v == 0 && v_cur != 0) r_nnz--;
-              else if (best_v != 0 && v_cur == 0) r_nnz++;
-              double d_alt = best_v - v_cur;
-              dsq += double(best_v) * best_v - double(v_cur) * v_cur;
-              ddot += d_alt * orig_u[c];
-              dsum += d_alt;
-              vrow[c] = int8_t(best_v);
-            }
-          };
-          for (int pass = 0; pass < 4; pass++) {
-            for (size_t c : c1) try_multi_v(c);
-            for (size_t c : c35) try_multi_v(c);
-            for (size_t c : c247) try_multi_v(c);
-          }
-        }
-      }
-      std::vector<int> idx(64);
-      for (size_t j = 0; j < 64; j++) idx[j] = int(j);
-      std::sort(idx.begin(), idx.end(), [&](int x, int y) {
-        return std::memcmp(&es[i_vq].data[size_t(x) * D], &es[i_vq].data[size_t(y) * D], D) < 0;
-      });
-      std::vector<int> perm(64);
-      for (size_t j = 0; j < 64; j++) {
-        uint32_t d = v_digs[j];
-        perm[j] = idx[d];
-        idx.erase(idx.begin() + d);
-      }
-      for (const auto& G : gs) {
-        if (G.key == i_vq && G.r0 == 0) {
-          apply_perm(es, G, perm);
-          break;
-        }
-      }
-      std::vector<double> old_v = v_orig;
-      for (size_t h = 0; h < Rv / 64; h++)
-        for (size_t j = 0; j < 64; j++)
-          std::memcpy(&v_orig[(64 * h + j) * D], &old_v[(64 * h + size_t(perm[j])) * D], D * sizeof(double));
-      }
-      const uint16_t* v_sc = reinterpret_cast<const uint16_t*>(es[i_vs].data.data());
-      std::vector<double> v_new(Rv * D, 0.0);
-      for (size_t j = 0; j < Rv; j++) {
-        double sc = bf16_val(v_sc[j]) * ch_mult[j];
-        const int8_t* vrow = reinterpret_cast<const int8_t*>(&es[i_vq].data[j * D]);
-        for (size_t d = 0; d < D; d++) v_new[j * D + d] = sc * vrow[d];
-      }
-      std::vector<double> cov(D * D, 0.0), cov_cross(D * D, 0.0), ch_imp(D, 0.0);
-      std::vector<double> nrm_new(Rv, 0.0), nrm_orig(Rv, 0.0);
-      for (size_t j = 0; j < Rv; j++) {
-        double sn = 0.0, so = 0.0;
-        for (size_t d = 0; d < D; d++) {
-          sn += v_new[j * D + d] * v_new[j * D + d];
-          so += v_orig[j * D + d] * v_orig[j * D + d];
-        }
-        nrm_new[j] = std::sqrt(sn + 1e-12);
-        nrm_orig[j] = std::sqrt(so + 1e-12);
-      }
-      for (size_t ci = 0; ci < D; ci++) {
-        size_t vi = (Rv == 64) ? (ci % 64) : ci;
-        const double* vni = &v_new[vi * D];
-        double ni = nrm_new[vi];
-        ch_imp[ci] = ni * ni;
-        for (size_t cj = 0; cj < D; cj++) {
-          size_t vj = (Rv == 64) ? (cj % 64) : cj;
-          const double* vnj = &v_new[vj * D];
-          const double* voj = &v_orig[vj * D];
-          double nj = nrm_new[vj], noj = nrm_orig[vj];
-          double dot_nn = 0.0, dot_no = 0.0;
-          for (size_t d = 0; d < D; d++) {
-            dot_nn += vni[d] * vnj[d];
-            dot_no += vni[d] * voj[d];
-          }
-          auto f_kern = [&](double rho) {
-            if (Rv == 64) return rho; // linear V in window attention
-            rho = std::max(-1.0, std::min(1.0, rho));
-            double th = std::acos(rho);
-            double j1 = (std::sin(th) + (kPi - th) * rho) / kPi;
-            return 0.5 * rho + 0.5 * j1;
-          };
-          double h_scale = (ci / 64 == cj / 64) ? 1.0 : ((Rv == 64) ? 0.25 : 0.10);
-          double eff_noj = (Rv == 192 && (lam_v > 0.0 || alpha_v > 1.0 || lam_o > 0.0 || alpha_o > 1.0)) ? nj : noj;
-          double s_nn = ni * nj * f_kern(dot_nn / (ni * nj)) * h_scale;
-          double s_no = ni * eff_noj * f_kern(dot_no / (ni * noj)) * h_scale;
-          if (ci == cj) {
-            s_nn += ridge_o_k * ni * ni;
-            s_no += ridge_o_k * ni * eff_noj;
-          }
-          cov[ci * D + cj] = s_nn;
-          cov_cross[ci * D + cj] = s_no;
-        }
-      }
-      double mean_cov = 0.0;
-      for (size_t c = 0; c < D; c++) mean_cov += cov[c * D + c];
-      mean_cov /= double(D);
-      if (blk >= o_min_blk)
-      for (size_t r = 0; r < D; r++) {
-        int8_t* orow = reinterpret_cast<int8_t*>(&es[i_oq].data[r * D]);
-        int r_nnz = 0;
-        for (size_t j = 0; j < D; j++) if (orow[j]) r_nnz++;
-        if (r_nnz == 0) continue;
-        double inv_alpha_o = 1.0;
-        if (alpha_o > 1.0) {
-          float sc_orig = bf16_val(o_sc_mut[r]);
-          uint16_t b_new = f32_to_bf16_4bit(float(sc_orig * alpha_o));
-          float sc_new = bf16_val(b_new);
-          if (sc_new > 0.0f && sc_orig > 0.0f) inv_alpha_o = double(sc_orig) / double(sc_new);
-          o_sc_mut[r] = b_new;
-        }
-        std::vector<int> orig_w(D);
-        for (size_t j = 0; j < D; j++) orig_w[j] = orow[j];
-        std::vector<double> g(D, 0.0);
-        for (size_t i = 0; i < D; i++) {
-          double s_g = 0.0;
-          for (size_t j = 0; j < D; j++)
-            s_g += (cov[i * D + j] - inv_alpha_o * cov_cross[i * D + j]) * orig_w[j];
-          g[i] = s_g;
-        }
-        auto snap_col = [&](size_t c, int vn_lo, int vn_hi) {
-          int v = orow[c];
-          double d_lo = vn_lo - v, d_hi = vn_hi - v, c_cc = cov[c * D + c];
-          double cost_hi = 2.0 * d_hi * g[c] + d_hi * d_hi * c_cc + lam_o * mean_cov * r_bits(vn_hi);
-          double cost_lo = 2.0 * d_lo * g[c] + d_lo * d_lo * c_cc + lam_o * mean_cov * r_bits(vn_lo);
-          int vn = (cost_hi <= cost_lo) ? vn_hi : vn_lo;
-          if (vn == 0 && v != 0 && r_nnz <= 1) vn = vn_hi;
-          if (vn == 0 && v != 0) r_nnz--;
-          double dv = vn - v;
-          orow[c] = int8_t(vn);
-          const double* cov_c = &cov[c * D];
-          for (size_t j = 0; j < D; j++) g[j] += dv * cov_c[j];
-        };
-        std::vector<size_t> c1, c35, c247;
-        for (size_t c = 0; c < D; c++) {
-          int a = std::abs(orig_w[c]);
-          if (a == 1) c1.push_back(c);
-          else if (a == 3 || a == 5 || a == 6) c35.push_back(c);
-          else if (a == 2 || a == 4 || a == 7) c247.push_back(c);
-        }
-        auto cmp_c = [&](size_t a, size_t b) { return ch_imp[a] < ch_imp[b]; };
-        std::sort(c1.begin(), c1.end(), cmp_c);
-        std::sort(c35.begin(), c35.end(), cmp_c);
-        std::sort(c247.begin(), c247.end(), cmp_c);
-        for (size_t c : c1) snap_col(c, 0, 2 * ((orig_w[c] > 0) ? 1 : -1));
-        for (size_t c : c35) {
-          int s = (orig_w[c] > 0) ? 1 : -1, a = std::abs(orig_w[c]);
-          int lo = (a == 3) ? 2 : 4, hi = (a == 3) ? 4 : 7;
-          snap_col(c, s * lo, s * hi);
-        }
-        if (lam_o == 0.0 && alpha_o == 1.0) {
-          for (int pass = 0; pass < 4; pass++) {
-            for (size_t c : c1) {
-              int s = (orig_w[c] > 0) ? 1 : -1, v_cur = orow[c], v_alt = (v_cur == 0) ? (2 * s) : 0;
-              double d_alt = v_alt - v_cur;
-              if (2.0 * d_alt * g[c] + d_alt * d_alt * cov[c * D + c] < -1e-12) {
-                orow[c] = int8_t(v_alt);
-                const double* cov_c = &cov[c * D];
-                for (size_t j = 0; j < D; j++) g[j] += d_alt * cov_c[j];
-              }
-            }
-            for (size_t c : c35) {
-              int s = (orig_w[c] > 0) ? 1 : -1, a = std::abs(orig_w[c]), v_cur = orow[c];
-              int lo = (a == 3) ? 2 : 4, hi = (a == 3) ? 4 : 7;
-              int v_alt = (v_cur == s * lo) ? (s * hi) : (s * lo);
-              double d_alt = v_alt - v_cur;
-              if (2.0 * d_alt * g[c] + d_alt * d_alt * cov[c * D + c] < -1e-12) {
-                orow[c] = int8_t(v_alt);
-                const double* cov_c = &cov[c * D];
-                for (size_t j = 0; j < D; j++) g[j] += d_alt * cov_c[j];
-              }
-            }
-          }
-        } else {
-          auto try_multi_o = [&](size_t c) {
-            int a = std::abs(orig_w[c]);
-            if (a == 0) return;
-            int s = (orig_w[c] > 0) ? 1 : -1, v_cur = orow[c];
-            int hi = (a <= 2) ? 2 : ((a <= 4) ? 4 : 7);
-            int lo_min = (min_lv_35 && a >= 5) ? 2 : ((min_lv_35 == 2 && a >= 3) ? 2 : 0);
-            const int levels[4] = {0, 2 * s, 4 * s, 7 * s};
-            int best_v = v_cur;
-            double best_cost = -1e-12;
-            double c_cc = cov[c * D + c];
-            for (int lv : levels) {
-              if (std::abs(lv) > hi || std::abs(lv) < lo_min || lv == v_cur) continue;
-              if (lv == 0 && v_cur != 0 && r_nnz <= 1) continue;
-              double d_alt = lv - v_cur;
-              double c_lv = 2.0 * d_alt * g[c] + d_alt * d_alt * c_cc + lam_o * mean_cov * (r_bits(lv) - r_bits(v_cur));
-              if (c_lv < best_cost) { best_cost = c_lv; best_v = lv; }
-            }
-            if (best_v != v_cur) {
-              if (best_v == 0 && v_cur != 0) r_nnz--;
-              else if (best_v != 0 && v_cur == 0) r_nnz++;
-              double d_alt = best_v - v_cur;
-              orow[c] = int8_t(best_v);
-              const double* cov_c = &cov[c * D];
-              for (size_t j = 0; j < D; j++) g[j] += d_alt * cov_c[j];
-            }
-          };
-          for (int pass = 0; pass < 4; pass++) {
-            for (size_t c : c1) try_multi_o(c);
-            for (size_t c : c35) try_multi_o(c);
-            for (size_t c : c247) try_multi_o(c);
-          }
-        }
-      }
-    }
-
     std::vector<uint8_t> enc = encodings(es, 5, true);
     BinEncoder EA;
     HeadCoder H;
@@ -3047,6 +1871,112 @@ int main(int argc, char** argv) {
     std::printf("qat-snap (min_blk=%d, up_min_blk=%d) -> %s: %zu B (%+ld B vs input, %+ld B in S), read back BIT IDENTICAL (%zu tensors)\n",
                 min_blk, up_min_blk, out_path, out.size(), long(out.size()) - long(raw_in.size()),
                 2 * (long(out.size()) - long(raw_in.size())), es.size());
+    return 0;
+  }
+  if (mode == "reenc-lossless" && (argc == 4 || argc == 5)) {
+    const char* in_path = argv[2];
+    const char* out_path = argv[3];
+    std::vector<Ent> es = load_ents(in_path);
+    std::vector<Group> gs = np_groups(es, true, true);
+    std::vector<uint8_t> keyflag(es.size(), 0);
+    size_t last = 0;
+    for (const auto& G : gs) {
+      for (auto p : G.rows_at) last = std::max(last, size_t(p.first));
+      for (auto p : G.elem_at) last = std::max(last, size_t(p.first));
+      for (auto p : G.cols_at) last = std::max(last, size_t(p.first));
+      last = std::max(last, size_t(G.key));
+      keyflag[G.key] = G.flag;
+    }
+    std::vector<uint8_t> enc = encodings(es, 5, true);
+    uint32_t K = 0;
+    {
+      HeadCoder HB; ValModels VB; BinEncoder scratch;
+      for (size_t i = 0; i <= last; i++) {
+        std::string cn = HB.code(scratch, es[i], uint8_t(enc[i] | keyflag[i]));
+        encode_values(scratch, VB, es[i], enc[i], cn, keyflag[i]);
+      }
+      {
+        Models& m = VB.m;
+        std::fill(m.cint4.begin(), m.cint4.end(), CountNode());
+        std::fill(m.cint4w.begin(), m.cint4w.end(), CountNode());
+        std::fill(m.cint4q7.begin(), m.cint4q7.end(), CountNode());
+        std::fill(m.cint4q3.begin(), m.cint4q3.end(), CountNode());
+        m.zrow = CountNode();
+        VB.zr_ctx.clear();
+        VB.sign_int4w_cn.clear();
+        VB.sign_2d_cn.clear();
+        VB.sign_rc_cn.clear();
+        VB.last_zrow.clear();
+        VB.cint4w_cn.clear();
+        VB.c2d_cn.clear();
+        VB.last_int4_cn.clear();
+        VB.last_bf16_cn.clear();
+        VB.last_f32_cn.clear();
+        for (int c = 0; c < 3; c++) m.qa0[c] = m.qa1[c] = CountNode();
+        VB.bf16c.clear();
+        VB.bf16c_hi.clear();
+        std::fill(VB.bf_hi_prev.begin(), VB.bf_hi_prev.end(), CountNode());
+        m.f32hl.assign(257 * 256, 1024);
+        VB.f32hl_ci.clear();
+        VB.f32hc.clear();
+        std::fill(VB.f32_hi_prev.begin(), VB.f32_hi_prev.end(), CountNode());
+      }
+      HB.in_A = false; VB.in_A = false;
+      BinEncoder EB;
+      for (size_t i = last + 1; i < es.size(); i++) {
+        std::string cn = HB.code(EB, es[i], enc[i]);
+        encode_values(EB, VB, es[i], enc[i], cn);
+      }
+      std::vector<uint8_t> B = EB.finish();
+      while (B.size() > 1 && B.back() == 0) B.pop_back();
+      size_t cap = capacity_bytes(gs);
+      if (B.size() - 1 > cap) die("Stream B overflow: tail=%zu", (B.size() - 1) - cap);
+      if (argc == 5) {
+        std::vector<uint8_t> ref = slurp(argv[4]);
+        if (ref.size() < 24 || std::memcmp(ref.data(), "FX2TFWP5", 8)) die("bad ref FX2TFWP5");
+        std::memcpy(&K, ref.data() + 20, 4);
+      } else {
+        K = uint32_t(B.size() - 1);
+      }
+      if (B.size() - 1 > K) die("Stream B overflow vs K: lenB=%zu > K=%u", B.size() - 1, K);
+      // Verify Lehmer digits in es actually decode to B[1..B.size()-1].
+      std::vector<uint32_t> x(size_t(K) / 4 + 1, 0);
+      for (size_t i = 0; i <= last; i++) {
+        if (!keyflag[i]) continue;
+        WTensor wt{};
+        wt.dtype = es[i].dt;
+        wt.ndim = uint8_t(es[i].shape.size());
+        for (size_t d = 0; d < wt.ndim; d++) wt.shape[d] = es[i].shape[d];
+        wt.numel = es[i].numel();
+        wt.data = es[i].data.data();
+        NpZiffern(wt, keyflag[i], x.data(), x.size());
+      }
+      if (std::memcmp(x.data(), B.data() + 1, B.size() - 1) != 0)
+        die("reenc-lossless: input key permutations do not carry Stream B (use `np` subcommand)");
+    }
+    BinEncoder EA; HeadCoder H; ValModels VA;
+    for (size_t i = 0; i <= last; i++) {
+      std::string cn = H.code(EA, es[i], uint8_t(enc[i] | keyflag[i]));
+      encode_values(EA, VA, es[i], enc[i], cn, keyflag[i]);
+    }
+    std::vector<uint8_t> A = EA.finish();
+    if (A.empty() || A[0] != 0) die("Stream A missing zero cache byte");
+    std::vector<uint8_t> out(8);
+    std::memcpy(out.data(), "FX2TFWP5", 8);
+    auto put = [&](uint32_t v) { auto b = u32le(v); out.insert(out.end(), b.begin(), b.end()); };
+    put(uint32_t(es.size())); put(uint32_t(last + 1)); put(uint32_t(A.size() - 1)); put(K);
+    out.insert(out.end(), A.begin() + 1, A.end());
+    spit(out_path, out);
+    std::vector<Ent> back = load_ents(out_path);
+    bool same = back.size() == es.size();
+    for (size_t i = 0; same && i < back.size(); i++)
+      same = back[i].name == es[i].name && back[i].dt == es[i].dt &&
+             back[i].shape == es[i].shape && back[i].data == es[i].data;
+    if (!same) { std::remove(out_path); die("ROUND-TRIP MISMATCH!"); }
+    unsigned long long h = 14695981039346656037ULL;
+    for (uint8_t b : out) h = (h ^ b) * 1099511628211ULL;
+    std::printf("reenc-lossless -> %s: %zu B (K=%u, tailB=0), 597/597 BIT IDENTICAL, FNV=0x%016llxULL\n",
+                out_path, out.size(), K, h);
     return 0;
   }
   std::fprintf(stderr, "usage: see the head comment of tools_src/tf1_np_codec.cpp\n");
